@@ -247,17 +247,28 @@ class JobQueue:
             ")"
         )
         if self._backend.dialect == "postgres":
-            # Evaluate pg_try_advisory_xact_lock after ORDER BY + FOR UPDATE SKIP LOCKED so a
-            # Seq Scan + Sort on small tables never acquires advisory locks on unselected scopes.
+            # Two-stage OFFSET 0 optimization fences prevent pull_up_subqueries from pushing
+            # pg_try_advisory_xact_lock below Sort (which would lock unselected scopes during a
+            # Seq Scan) and avoid row-locking skipped rows whose scope xact lock is already held.
             select_sql = (
+                "SELECT id FROM ("
                 "SELECT id FROM ("
                 "SELECT id, tenant_id, principal_id, namespace FROM memory_jobs "
                 f"WHERE status = 'queued' AND available_at <= ? AND {not_leased_scope} "
-                "ORDER BY id FOR UPDATE SKIP LOCKED"
-                ") AS cand "
+                "ORDER BY id OFFSET 0"
+                ") AS ordered_cand "
                 "WHERE pg_try_advisory_xact_lock("
                 "hashtext('gluomem_scope_lease'), "
-                "hashtext(cand.tenant_id || ':' || cand.principal_id || ':' || cand.namespace)"
+                "hashtext("
+                "ordered_cand.tenant_id || ':' || ordered_cand.principal_id || ':' || "
+                "ordered_cand.namespace"
+                ")"
+                ") OFFSET 0"
+                ") AS scope_cand "
+                "WHERE EXISTS ("
+                "SELECT 1 FROM memory_jobs AS lock_j "
+                "WHERE lock_j.id = scope_cand.id AND lock_j.status = 'queued' "
+                "FOR UPDATE SKIP LOCKED"
                 ") LIMIT 1"
             )
         else:
