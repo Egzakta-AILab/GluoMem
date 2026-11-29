@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -19,6 +19,9 @@ from gluomem.timeutil import now_utc, now_utc_iso, to_storage, utc_key
 __all__ = ["Entity", "KgSnapshot", "KnowledgeGraph", "Relation"]
 
 _WORD_RE = re.compile(r"\b\w+\b", re.UNICODE)
+_HYPHEN_TOKEN_RE = re.compile(r"\b\w+(?:-\w+)+\b", re.UNICODE)
+_MAX_SEED_CANDIDATES = 128
+_MAX_SEED_NGRAM = 5
 
 _ENTITY_COLS = (
     "id, entity_type, name, properties, valid_from, valid_to, recorded_at, "
@@ -538,40 +541,100 @@ class KnowledgeGraph:
         ]
         return KgSnapshot(entities=entities, relations=relations)
 
+    def _entity_ids_by_canonical_names(
+        self,
+        forms: Sequence[str],
+        *,
+        scope: MemoryScope,
+        now_iso: str | None = None,
+    ) -> list[int]:
+        if not forms:
+            return []
+        placeholders = ",".join("?" for _ in forms)
+        if now_iso is None:
+            rows = self._backend.fetchall(
+                f"SELECT id FROM knowledge_entities "
+                f"WHERE {scope_sql()} "
+                f"AND valid_to IS NULL AND canonical_name IN ({placeholders}) "
+                f"ORDER BY id ASC",
+                (
+                    *scope.as_tuple(),
+                    *forms,
+                ),
+            )
+        else:
+            t = utc_key(now_iso)
+            rows = self._backend.fetchall(
+                f"SELECT id FROM knowledge_entities "
+                f"WHERE {scope_sql()} "
+                "AND REPLACE(valid_from, ' ', 'T') <= ? "
+                "AND (valid_to IS NULL OR REPLACE(valid_to, ' ', 'T') > ?) "
+                f"AND canonical_name IN ({placeholders}) "
+                f"ORDER BY id ASC",
+                (
+                    *scope.as_tuple(),
+                    t,
+                    t,
+                    *forms,
+                ),
+            )
+        return [int(r["id"]) for r in rows]
+
     def seed_entities(
         self,
         query: str,
         kg_cfg: KgConfig,
         *,
         scope: MemoryScope | None = None,
+        now_iso: str | None = None,
     ) -> list[int]:
-        """Seed KG entities in ``scope`` from ``query`` via word-boundary token matching."""
+        """Seed KG entities in ``scope`` from ``query`` via token and n-gram matching."""
         eff_scope = self._eff_scope(scope)
         allow = {t.lower() for t in kg_cfg.tech_allowlist}
         min_len = kg_cfg.seed_min_len
 
-        candidates: set[str] = set()
-        for raw in _WORD_RE.findall(query):
+        candidates: list[str] = []
+        seen: set[str] = set()
+
+        def _add(value: str) -> None:
+            if len(candidates) >= _MAX_SEED_CANDIDATES:
+                return
+            norm = normalize(value, kg_cfg)
+            if norm and norm not in seen:
+                seen.add(norm)
+                candidates.append(norm)
+
+        raw_words = _WORD_RE.findall(query)
+        for raw in raw_words:
             tok = raw.lower()
             if len(tok) >= min_len or tok in allow:
-                candidates.add(normalize(raw, kg_cfg))
+                _add(raw)
+
+        for hyphen_tok in _HYPHEN_TOKEN_RE.findall(query):
+            _add(hyphen_tok)
+            _add(hyphen_tok.replace("-", " "))
+
+        lower_words = [w.lower() for w in raw_words]
+        max_n = min(_MAX_SEED_NGRAM, len(lower_words))
+        for n in range(2, max_n + 1):
+            if len(candidates) >= _MAX_SEED_CANDIDATES:
+                break
+            for i in range(len(lower_words) - n + 1):
+                if len(candidates) >= _MAX_SEED_CANDIDATES:
+                    break
+                _add(" ".join(lower_words[i : i + n]))
+
+        if len(candidates) < _MAX_SEED_CANDIDATES and len(lower_words) >= 2:
+            for i in range(len(lower_words) - 1):
+                if len(candidates) >= _MAX_SEED_CANDIDATES:
+                    break
+                _add(f"{lower_words[i]}-{lower_words[i + 1]}")
 
         if not candidates:
             return []
 
         forms = expand_aliases(candidates, kg_cfg)
-        placeholders = ",".join("?" for _ in forms)
-        rows = self._backend.fetchall(
-            f"SELECT id FROM knowledge_entities "
-            f"WHERE {scope_sql()} "
-            f"AND valid_to IS NULL AND canonical_name IN ({placeholders}) "
-            f"ORDER BY id ASC",
-            (
-                *eff_scope.as_tuple(),
-                *forms,
-            ),
-        )
-        return [int(r["id"]) for r in rows]
+        return self._entity_ids_by_canonical_names(forms, scope=eff_scope, now_iso=now_iso)
 
     def bfs_distances(
         self,
@@ -579,22 +642,40 @@ class KnowledgeGraph:
         depth: int,
         *,
         scope: MemoryScope | None = None,
+        now_iso: str | None = None,
     ) -> dict[int, int]:
-        """Symmetric BFS over the currently-valid relation subgraph in ``scope``."""
+        """Symmetric BFS over the valid relation subgraph in ``scope`` at ``now_iso``."""
         if depth < 0 or not seeds:
             return {}
         eff_scope = self._eff_scope(scope)
         seed_ph = ",".join("?" for _ in seeds)
-        valid_seed_rows = self._backend.fetchall(
-            f"SELECT id FROM knowledge_entities "
-            f"WHERE {scope_sql()} "
-            f"AND valid_to IS NULL AND id IN ({seed_ph}) "
-            f"ORDER BY id ASC",
-            (
-                *eff_scope.as_tuple(),
-                *[int(s) for s in seeds],
-            ),
-        )
+        if now_iso is None:
+            valid_seed_rows = self._backend.fetchall(
+                f"SELECT id FROM knowledge_entities "
+                f"WHERE {scope_sql()} "
+                f"AND valid_to IS NULL AND id IN ({seed_ph}) "
+                f"ORDER BY id ASC",
+                (
+                    *eff_scope.as_tuple(),
+                    *[int(s) for s in seeds],
+                ),
+            )
+        else:
+            t = utc_key(now_iso)
+            valid_seed_rows = self._backend.fetchall(
+                f"SELECT id FROM knowledge_entities "
+                f"WHERE {scope_sql()} "
+                "AND REPLACE(valid_from, ' ', 'T') <= ? "
+                "AND (valid_to IS NULL OR REPLACE(valid_to, ' ', 'T') > ?) "
+                f"AND id IN ({seed_ph}) "
+                f"ORDER BY id ASC",
+                (
+                    *eff_scope.as_tuple(),
+                    t,
+                    t,
+                    *[int(s) for s in seeds],
+                ),
+            )
         scoped_seeds = [int(r["id"]) for r in valid_seed_rows]
         if not scoped_seeds:
             return {}
@@ -606,21 +687,51 @@ class KnowledgeGraph:
                 dist[sid] = 0
                 frontier.append(sid)
 
+        t_key = utc_key(now_iso) if now_iso is not None else None
         for d in range(depth):
             if not frontier:
                 break
             ph = ",".join("?" for _ in frontier)
-            rows = self._backend.fetchall(
-                f"SELECT source_id, target_id FROM knowledge_relations "
-                f"WHERE {scope_sql()} "
-                f"AND valid_to IS NULL "
-                f"AND (source_id IN ({ph}) OR target_id IN ({ph}))",
-                (
-                    *eff_scope.as_tuple(),
-                    *frontier,
-                    *frontier,
-                ),
-            )
+            if t_key is None:
+                rows = self._backend.fetchall(
+                    f"SELECT source_id, target_id FROM knowledge_relations "
+                    f"WHERE {scope_sql()} "
+                    f"AND valid_to IS NULL "
+                    f"AND (source_id IN ({ph}) OR target_id IN ({ph}))",
+                    (
+                        *eff_scope.as_tuple(),
+                        *frontier,
+                        *frontier,
+                    ),
+                )
+            else:
+                rows = self._backend.fetchall(
+                    "SELECT source_id, target_id FROM knowledge_relations "
+                    f"WHERE {scope_sql()} "
+                    "AND REPLACE(valid_from, ' ', 'T') <= ? "
+                    "AND (valid_to IS NULL OR REPLACE(valid_to, ' ', 'T') > ?) "
+                    f"AND (source_id IN ({ph}) OR target_id IN ({ph})) "
+                    "UNION "
+                    "SELECT r.source_id, r.target_id "
+                    "FROM knowledge_relation_history h "
+                    "JOIN knowledge_relations r ON r.id = h.relation_id "
+                    f"WHERE {scope_sql('r')} "
+                    "AND REPLACE(h.valid_from, ' ', 'T') <= ? "
+                    "AND REPLACE(h.valid_to, ' ', 'T') > ? "
+                    f"AND (r.source_id IN ({ph}) OR r.target_id IN ({ph}))",
+                    (
+                        *eff_scope.as_tuple(),
+                        t_key,
+                        t_key,
+                        *frontier,
+                        *frontier,
+                        *eff_scope.as_tuple(),
+                        t_key,
+                        t_key,
+                        *frontier,
+                        *frontier,
+                    ),
+                )
             next_frontier: list[int] = []
             for r in rows:
                 for nb in (int(r["source_id"]), int(r["target_id"])):
@@ -635,40 +746,76 @@ class KnowledgeGraph:
         query: str,
         kg_cfg: KgConfig,
         *,
-        recent_entities: list[int] | None = None,
-        depth: int,
+        recent_entities: Sequence[int | str] | None = None,
+        depth: int = 2,
         scope: MemoryScope | None = None,
+        now_iso: str | None = None,
     ) -> dict[int, int]:
         """Map each candidate frame in ``scope`` to its minimum BFS distance from the query."""
         eff_depth = int(depth)
         if eff_depth < 0:
             return {}
         eff_scope = self._eff_scope(scope)
+        eff_now_key = utc_key(now_iso) if now_iso is not None else utc_key(now_utc_iso())
 
-        seeds: set[int] = set(self.seed_entities(query, kg_cfg, scope=eff_scope))
+        seeds: set[int] = set(self.seed_entities(query, kg_cfg, scope=eff_scope, now_iso=now_iso))
         if recent_entities:
-            seeds.update(int(e) for e in recent_entities)
+            recent_names: list[str] = []
+            for item in recent_entities:
+                if isinstance(item, int):
+                    seeds.add(item)
+                else:
+                    recent_names.append(str(item))
+            if recent_names:
+                forms = expand_aliases(recent_names, kg_cfg)
+                seeds.update(
+                    self._entity_ids_by_canonical_names(forms, scope=eff_scope, now_iso=now_iso)
+                )
         if not seeds:
             return {}
 
-        distances = self.bfs_distances(sorted(seeds), eff_depth, scope=eff_scope)
+        distances = self.bfs_distances(sorted(seeds), eff_depth, scope=eff_scope, now_iso=now_iso)
         if not distances:
             return {}
 
         reached_ids = sorted(distances)
         ph = ",".join("?" for _ in reached_ids)
-        rows = self._backend.fetchall(
-            f"SELECT kef.entity_id AS entity_id, kef.frame_id AS frame_id "
-            f"FROM kg_entity_frames kef "
-            f"JOIN memory_frames m ON m.id = kef.frame_id "
-            f"WHERE kef.entity_id IN ({ph}) "
-            f"AND {scope_sql('m')} AND {eligible_sql('m')}",
-            (
-                *reached_ids,
-                *eff_scope.as_tuple(),
-                utc_key(now_utc_iso()),
-            ),
-        )
+        if now_iso is None:
+            rows = self._backend.fetchall(
+                f"SELECT kef.entity_id AS entity_id, kef.frame_id AS frame_id "
+                f"FROM kg_entity_frames kef "
+                f"JOIN knowledge_entities e ON e.id = kef.entity_id "
+                f"JOIN memory_frames m ON m.id = kef.frame_id "
+                f"WHERE kef.entity_id IN ({ph}) "
+                f"AND {scope_sql('e')} AND e.valid_to IS NULL "
+                f"AND {scope_sql('m')} AND {eligible_sql('m')}",
+                (
+                    *reached_ids,
+                    *eff_scope.as_tuple(),
+                    *eff_scope.as_tuple(),
+                    eff_now_key,
+                ),
+            )
+        else:
+            rows = self._backend.fetchall(
+                f"SELECT kef.entity_id AS entity_id, kef.frame_id AS frame_id "
+                f"FROM kg_entity_frames kef "
+                f"JOIN knowledge_entities e ON e.id = kef.entity_id "
+                f"JOIN memory_frames m ON m.id = kef.frame_id "
+                f"WHERE kef.entity_id IN ({ph}) "
+                f"AND {scope_sql('e')} "
+                "AND REPLACE(e.valid_from, ' ', 'T') <= ? "
+                "AND (e.valid_to IS NULL OR REPLACE(e.valid_to, ' ', 'T') > ?) "
+                f"AND {scope_sql('m')} AND {eligible_sql('m')}",
+                (
+                    *reached_ids,
+                    *eff_scope.as_tuple(),
+                    eff_now_key,
+                    eff_now_key,
+                    *eff_scope.as_tuple(),
+                    eff_now_key,
+                ),
+            )
         frame_distance: dict[int, int] = {}
         for row in rows:
             eid = int(row["entity_id"])

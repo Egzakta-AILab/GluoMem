@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any
 
 from gluomem.search.multilingual import fold_to_ascii
 from gluomem.storage.backend import DatabaseBackend
-from gluomem.storage.scope import MemoryScope, eligible_sql, resolve_scope, scope_sql
+from gluomem.storage.scope import MemoryScope, eligible_sql, kinds_sql, resolve_scope, scope_sql
 from gluomem.timeutil import now_iso
 
 
@@ -17,6 +18,7 @@ def search_like(
     *,
     scope: MemoryScope | None = None,
     now: str | None = None,
+    kinds: Sequence[str] | None = None,
 ) -> list[int]:
     """Find eligible scoped frames containing every token, with LIKE metacharacters escaped."""
     tokens = [query] if isinstance(query, str) else query
@@ -29,15 +31,16 @@ def search_like(
     clauses = " AND ".join(
         "(content LIKE ? ESCAPE '\\' OR folded_content LIKE ? ESCAPE '\\')" for _ in tokens
     )
+    kind_clause, kind_params = kinds_sql(kinds)
     params: list[Any] = [
         pattern
         for token in tokens
         for pattern in (escape(token), escape(fold_to_ascii(token) or token))
     ]
-    params.extend([*resolve_scope(scope).as_tuple(), now_iso(now), int(limit)])
+    params.extend([*resolve_scope(scope).as_tuple(), now_iso(now), *kind_params, int(limit)])
     rows = backend.fetchall(
         f"SELECT id FROM memory_frames WHERE {clauses} "
-        f"AND {scope_sql()} AND {eligible_sql()} ORDER BY id ASC LIMIT ?",
+        f"AND {scope_sql()} AND {eligible_sql()}{kind_clause} ORDER BY id DESC LIMIT ?",
         params,
     )
     return [int(row["id"]) for row in rows]

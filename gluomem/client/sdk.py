@@ -5,6 +5,7 @@ from __future__ import annotations
 import time
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar
+from urllib.parse import quote
 
 from pydantic import TypeAdapter, ValidationError
 
@@ -12,13 +13,23 @@ from gluomem.client.models import (
     HEADER_NAMESPACE,
     HEADER_PRINCIPAL,
     HEADER_TENANT,
+    ArchiveWorkingMemoryResponse,
+    CompiledContextResponse,
     CorrectResponse,
+    DreamAuditResponse,
+    ExpandedSourceResponse,
+    ExpandedUnitModel,
     ForgetResponse,
     IngestEventResponse,
     JobResponse,
     ListMemoriesResponse,
+    ListProceduresResponse,
     MemoryFrameModel,
     MemoryKind,
+    OutboxSearchResponse,
+    OutboxTurnModel,
+    PostCompactResponse,
+    ProcedureResponse,
     ProvenanceModel,
     RecallHitModel,
     RecallResponse,
@@ -27,7 +38,11 @@ from gluomem.client.models import (
     ScopeModel,
     SourceType,
     SweepExpiredResponse,
+    VerificationStatus,
+    WorkingMemoryResponse,
+    WorkingStatus,
 )
+from gluomem.embedding.reranker import make_reranker
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -121,10 +136,11 @@ class _Operations:
         event_time: str | None = None,
         created_at: str | None = None,
         force_reassert: bool = False,
+        conflicts_with: int | None = None,
         scope: Any = None,
         async_mode: bool = False,
     ) -> _Spec[Any]:
-        body = {
+        body: dict[str, Any] = {
             "event_id": event_id,
             "source_ref": source_ref,
             "content": content,
@@ -140,6 +156,8 @@ class _Operations:
             "force_reassert": force_reassert,
             "async_mode": async_mode,
         }
+        if conflicts_with is not None:
+            body["conflicts_with"] = conflicts_with
         return self._spec(
             "POST",
             "/v1/events",
@@ -165,20 +183,49 @@ class _Operations:
         since: str | None = None,
         until: str | None = None,
         now_iso: str | None = None,
+        kinds: Sequence[MemoryKind] | None = None,
+        token_budget: int | None = None,
         scope: Any = None,
     ) -> _Spec[RecallResponse]:
+        body: dict[str, Any] = {
+            "query": query,
+            "k": k,
+            "profile": profile,
+            "since": since,
+            "until": until,
+            "now_iso": now_iso,
+        }
+        if kinds is not None:
+            body["kinds"] = list(kinds)
+        if token_budget is not None:
+            body["token_budget"] = token_budget
         return self._spec(
             "POST",
             "/v1/memories:recall",
             RecallResponse,
             scope=scope,
+            json=body,
+        )
+
+    def search_outbox(
+        self,
+        query: str,
+        *,
+        limit: int = 10,
+        unconsolidated_only: bool = True,
+        source_ref: str | None = None,
+        scope: Any = None,
+    ) -> _Spec[OutboxSearchResponse]:
+        return self._spec(
+            "POST",
+            "/v1/outbox:search",
+            OutboxSearchResponse,
+            scope=scope,
             json={
                 "query": query,
-                "k": k,
-                "profile": profile,
-                "since": since,
-                "until": until,
-                "now_iso": now_iso,
+                "limit": limit,
+                "unconsolidated_only": unconsolidated_only,
+                "source_ref": source_ref,
             },
         )
 
@@ -275,6 +322,244 @@ class _Operations:
     def export_memories(self, *, scope: Any = None) -> _Spec[dict[str, Any]]:
         return self._spec("POST", "/v1/memories:export", dict[str, Any], scope=scope)
 
+    def compile_context(
+        self,
+        *,
+        session_key: str | None = None,
+        project_id: str | None = None,
+        l0_token_budget: int = 1200,
+        l1_token_budget: int = 1500,
+        l1_max_lines: int = 200,
+        scope: Any = None,
+    ) -> _Spec[CompiledContextResponse]:
+        return self._spec(
+            "POST",
+            "/v1/context:compile",
+            CompiledContextResponse,
+            scope=scope,
+            json={
+                "session_key": session_key,
+                "project_id": project_id,
+                "l0_token_budget": l0_token_budget,
+                "l1_token_budget": l1_token_budget,
+                "l1_max_lines": l1_max_lines,
+            },
+        )
+
+    def expand_source(
+        self,
+        *,
+        frame_id: int | None = None,
+        gop_id: str | None = None,
+        source_ref: str | None = None,
+        token_budget: int = 2000,
+        scope: Any = None,
+    ) -> _Spec[ExpandedSourceResponse]:
+        return self._spec(
+            "POST",
+            "/v1/memories:expand",
+            ExpandedSourceResponse,
+            scope=scope,
+            json={
+                "frame_id": frame_id,
+                "gop_id": gop_id,
+                "source_ref": source_ref,
+                "token_budget": token_budget,
+            },
+        )
+
+    def get_working_memory(
+        self, session_key: str = "default", *, scope: Any = None
+    ) -> _Spec[WorkingMemoryResponse]:
+        enc = quote(session_key, safe="")
+        return self._spec("GET", f"/v1/working-memory/{enc}", WorkingMemoryResponse, scope=scope)
+
+    def upsert_working_memory(
+        self,
+        session_key: str = "default",
+        *,
+        project_id: str | None = None,
+        status: WorkingStatus | None = None,
+        goal: str | None = None,
+        plan_markdown: str | None = None,
+        constraints: Sequence[str] | None = None,
+        add_constraints: Sequence[str] = (),
+        todos: Sequence[dict[str, Any]] | None = None,
+        blockers: Sequence[str] | None = None,
+        handoff_notes: str | None = None,
+        scope: Any = None,
+    ) -> _Spec[WorkingMemoryResponse]:
+        enc = quote(session_key, safe="")
+        body: dict[str, Any] = {
+            "project_id": project_id,
+            "status": status,
+            "goal": goal,
+            "plan_markdown": plan_markdown,
+            "constraints": list(constraints) if constraints is not None else None,
+            "add_constraints": list(add_constraints),
+            "todos": [dict(t) for t in todos] if todos is not None else None,
+            "blockers": list(blockers) if blockers is not None else None,
+            "handoff_notes": handoff_notes,
+        }
+        return self._spec(
+            "PUT", f"/v1/working-memory/{enc}", WorkingMemoryResponse, scope=scope, json=body
+        )
+
+    def archive_working_memory(
+        self,
+        session_key: str = "default",
+        *,
+        create_episodic_summary: bool = True,
+        handoff_notes: str | None = None,
+        scope: Any = None,
+    ) -> _Spec[ArchiveWorkingMemoryResponse]:
+        enc = quote(session_key, safe="")
+        return self._spec(
+            "POST",
+            f"/v1/working-memory/{enc}:archive",
+            ArchiveWorkingMemoryResponse,
+            scope=scope,
+            json={
+                "create_episodic_summary": create_episodic_summary,
+                "handoff_notes": handoff_notes,
+            },
+        )
+
+    def pre_compact(
+        self,
+        session_key: str = "default",
+        *,
+        transcript_tail: str | None = None,
+        scope: Any = None,
+    ) -> _Spec[WorkingMemoryResponse]:
+        enc = quote(session_key, safe="")
+        return self._spec(
+            "POST",
+            f"/v1/working-memory/{enc}:pre-compact",
+            WorkingMemoryResponse,
+            scope=scope,
+            json={"transcript_tail": transcript_tail},
+        )
+
+    def post_compact(
+        self,
+        session_key: str = "default",
+        *,
+        token_budget: int = 2400,
+        scope: Any = None,
+    ) -> _Spec[PostCompactResponse]:
+        enc = quote(session_key, safe="")
+        return self._spec(
+            "POST",
+            f"/v1/working-memory/{enc}:post-compact",
+            PostCompactResponse,
+            scope=scope,
+            json={"token_budget": token_budget},
+        )
+
+    def record_procedure(
+        self,
+        *,
+        name: str,
+        content: str,
+        trigger_condition: str = "",
+        steps: Sequence[str] = (),
+        pitfalls: Sequence[str] = (),
+        environment: dict[str, Any] | None = None,
+        verified_by_user: bool = False,
+        gop_id: str | None = None,
+        scope: Any = None,
+    ) -> _Spec[ProcedureResponse]:
+        return self._spec(
+            "POST",
+            "/v1/procedures",
+            ProcedureResponse,
+            scope=scope,
+            json={
+                "name": name,
+                "content": content,
+                "trigger_condition": trigger_condition,
+                "steps": list(steps),
+                "pitfalls": list(pitfalls),
+                "environment": dict(environment or {}),
+                "verified_by_user": verified_by_user,
+                "gop_id": gop_id,
+            },
+        )
+
+    def record_procedure_execution(
+        self,
+        frame_id: int,
+        *,
+        action: str = "",
+        expected: str = "",
+        actual: str = "",
+        passed: bool,
+        environment: dict[str, Any] | None = None,
+        observed_at: str | None = None,
+        scope: Any = None,
+    ) -> _Spec[ProcedureResponse]:
+        return self._spec(
+            "POST",
+            f"/v1/procedures/{frame_id}:executions",
+            ProcedureResponse,
+            scope=scope,
+            json={
+                "action": action,
+                "expected": expected,
+                "actual": actual,
+                "passed": passed,
+                "environment": dict(environment or {}),
+                "observed_at": observed_at,
+            },
+        )
+
+    def list_procedures(
+        self,
+        *,
+        statuses: Sequence[VerificationStatus] | None = None,
+        limit: int = 50,
+        scope: Any = None,
+    ) -> _Spec[ListProceduresResponse]:
+        params: dict[str, Any] = {"limit": limit}
+        if statuses is not None:
+            params["statuses"] = list(statuses)
+        return self._spec(
+            "GET", "/v1/procedures", ListProceduresResponse, scope=scope, params=params
+        )
+
+    def _dream_audit(
+        self,
+        *,
+        max_frames: int = 50,
+        fold_p_frames: bool = True,
+        dedup_key: str | None = None,
+        scope: Any = None,
+        async_mode: bool = False,
+    ) -> _Spec[Any]:
+        body: dict[str, Any] = {
+            "max_frames": max_frames,
+            "fold_p_frames": fold_p_frames,
+            "async_mode": async_mode,
+        }
+        if dedup_key is not None:
+            body["dedup_key"] = dedup_key
+        return self._spec(
+            "POST",
+            "/v1/maintenance/dream-audit",
+            JobResponse if async_mode else DreamAuditResponse,
+            scope=scope,
+            json=body,
+        )
+
+    def dream_audit(self, **kwargs: Any) -> _Spec[DreamAuditResponse]:
+        kwargs.pop("async_mode", None)
+        return self._dream_audit(async_mode=False, **kwargs)
+
+    def enqueue_dream_audit(self, **kwargs: Any) -> _Spec[JobResponse]:
+        kwargs.pop("async_mode", None)
+        return self._dream_audit(async_mode=True, **kwargs)
+
     def get_job(self, job_id: int, *, scope: Any = None) -> _Spec[JobResponse]:
         return self._spec("GET", f"/v1/jobs/{job_id}", JobResponse, scope=scope)
 
@@ -353,6 +638,9 @@ class GluoMemClient(_Transport):
     def recall(self, query: str, **kwargs: Any) -> RecallResponse:
         return self._send(self._ops.recall(query, **kwargs))
 
+    def search_outbox(self, query: str, **kwargs: Any) -> OutboxSearchResponse:
+        return self._send(self._ops.search_outbox(query, **kwargs))
+
     def list_memories(self, **kwargs: Any) -> ListMemoriesResponse:
         return self._send(self._ops.list_memories(**kwargs))
 
@@ -381,6 +669,48 @@ class GluoMemClient(_Transport):
 
     def export_memories(self, **kwargs: Any) -> dict[str, Any]:
         return self._send(self._ops.export_memories(**kwargs))
+
+    def compile_context(self, **kwargs: Any) -> CompiledContextResponse:
+        return self._send(self._ops.compile_context(**kwargs))
+
+    def expand_source(self, **kwargs: Any) -> ExpandedSourceResponse:
+        return self._send(self._ops.expand_source(**kwargs))
+
+    def get_working_memory(
+        self, session_key: str = "default", **kwargs: Any
+    ) -> WorkingMemoryResponse:
+        return self._send(self._ops.get_working_memory(session_key, **kwargs))
+
+    def upsert_working_memory(
+        self, session_key: str = "default", **kwargs: Any
+    ) -> WorkingMemoryResponse:
+        return self._send(self._ops.upsert_working_memory(session_key, **kwargs))
+
+    def archive_working_memory(
+        self, session_key: str = "default", **kwargs: Any
+    ) -> ArchiveWorkingMemoryResponse:
+        return self._send(self._ops.archive_working_memory(session_key, **kwargs))
+
+    def pre_compact(self, session_key: str = "default", **kwargs: Any) -> WorkingMemoryResponse:
+        return self._send(self._ops.pre_compact(session_key, **kwargs))
+
+    def post_compact(self, session_key: str = "default", **kwargs: Any) -> PostCompactResponse:
+        return self._send(self._ops.post_compact(session_key, **kwargs))
+
+    def record_procedure(self, **kwargs: Any) -> ProcedureResponse:
+        return self._send(self._ops.record_procedure(**kwargs))
+
+    def record_procedure_execution(self, frame_id: int, **kwargs: Any) -> ProcedureResponse:
+        return self._send(self._ops.record_procedure_execution(frame_id, **kwargs))
+
+    def list_procedures(self, **kwargs: Any) -> ListProceduresResponse:
+        return self._send(self._ops.list_procedures(**kwargs))
+
+    def dream_audit(self, **kwargs: Any) -> DreamAuditResponse:
+        return self._send(self._ops.dream_audit(**kwargs))
+
+    def enqueue_dream_audit(self, **kwargs: Any) -> JobResponse:
+        return self._send(self._ops.enqueue_dream_audit(**kwargs))
 
     def get_job(self, job_id: int, **kwargs: Any) -> JobResponse:
         return self._send(self._ops.get_job(job_id, **kwargs))
@@ -435,6 +765,9 @@ class AsyncGluoMemClient(_Transport):
     async def recall(self, query: str, **kwargs: Any) -> RecallResponse:
         return await self._asend(self._ops.recall(query, **kwargs))
 
+    async def search_outbox(self, query: str, **kwargs: Any) -> OutboxSearchResponse:
+        return await self._asend(self._ops.search_outbox(query, **kwargs))
+
     async def list_memories(self, **kwargs: Any) -> ListMemoriesResponse:
         return await self._asend(self._ops.list_memories(**kwargs))
 
@@ -466,6 +799,52 @@ class AsyncGluoMemClient(_Transport):
     async def export_memories(self, **kwargs: Any) -> dict[str, Any]:
         return await self._asend(self._ops.export_memories(**kwargs))
 
+    async def compile_context(self, **kwargs: Any) -> CompiledContextResponse:
+        return await self._asend(self._ops.compile_context(**kwargs))
+
+    async def expand_source(self, **kwargs: Any) -> ExpandedSourceResponse:
+        return await self._asend(self._ops.expand_source(**kwargs))
+
+    async def get_working_memory(
+        self, session_key: str = "default", **kwargs: Any
+    ) -> WorkingMemoryResponse:
+        return await self._asend(self._ops.get_working_memory(session_key, **kwargs))
+
+    async def upsert_working_memory(
+        self, session_key: str = "default", **kwargs: Any
+    ) -> WorkingMemoryResponse:
+        return await self._asend(self._ops.upsert_working_memory(session_key, **kwargs))
+
+    async def archive_working_memory(
+        self, session_key: str = "default", **kwargs: Any
+    ) -> ArchiveWorkingMemoryResponse:
+        return await self._asend(self._ops.archive_working_memory(session_key, **kwargs))
+
+    async def pre_compact(
+        self, session_key: str = "default", **kwargs: Any
+    ) -> WorkingMemoryResponse:
+        return await self._asend(self._ops.pre_compact(session_key, **kwargs))
+
+    async def post_compact(
+        self, session_key: str = "default", **kwargs: Any
+    ) -> PostCompactResponse:
+        return await self._asend(self._ops.post_compact(session_key, **kwargs))
+
+    async def record_procedure(self, **kwargs: Any) -> ProcedureResponse:
+        return await self._asend(self._ops.record_procedure(**kwargs))
+
+    async def record_procedure_execution(self, frame_id: int, **kwargs: Any) -> ProcedureResponse:
+        return await self._asend(self._ops.record_procedure_execution(frame_id, **kwargs))
+
+    async def list_procedures(self, **kwargs: Any) -> ListProceduresResponse:
+        return await self._asend(self._ops.list_procedures(**kwargs))
+
+    async def dream_audit(self, **kwargs: Any) -> DreamAuditResponse:
+        return await self._asend(self._ops.dream_audit(**kwargs))
+
+    async def enqueue_dream_audit(self, **kwargs: Any) -> JobResponse:
+        return await self._asend(self._ops.enqueue_dream_audit(**kwargs))
+
     async def get_job(self, job_id: int, **kwargs: Any) -> JobResponse:
         return await self._asend(self._ops.get_job(job_id, **kwargs))
 
@@ -485,6 +864,26 @@ def _group_frames(
 _UNSET: Any = object()
 
 
+def _is_fake_embedder(embedder: Any) -> bool:
+    fp = getattr(embedder, "fingerprint", None)
+    return getattr(fp, "implementation", None) == "gluomem.mock"
+
+
+def _resolve_reranker(
+    cfg: AppConfig,
+    *,
+    reranker: Reranker | None = _UNSET,
+    embedder: Any = None,
+) -> Reranker | None:
+    if reranker is not _UNSET:
+        return reranker
+    if not cfg.search.rerank.enabled:
+        return None
+    if cfg.search.abstain.score != "rerank" and _is_fake_embedder(embedder):
+        return None
+    return make_reranker(cfg)
+
+
 class EmbeddedMemoryClient:
     """In-process memory client with the same surface and contracts as ``GluoMemClient``."""
 
@@ -499,7 +898,7 @@ class EmbeddedMemoryClient:
         kg: KnowledgeGraph | None = None,
         queue: JobQueue | None = None,
         extractors: Extractors | None = None,
-        reranker: Reranker | None = None,
+        reranker: Reranker | None = _UNSET,
         owns_db: bool = False,
     ) -> None:
         from gluomem.config.app_config import AppConfig as _AppConfig
@@ -539,11 +938,16 @@ class EmbeddedMemoryClient:
             )
         self.store = store
         self.kg = kg if kg is not None else _KnowledgeGraph(db, scope=self._default_scope)
-        self.search = (
-            search
-            if search is not None
-            else _HybridSearch(db, self.store, self.cfg, kg=self.kg, reranker=reranker)
-        )
+        if search is not None:
+            self._reranker: Reranker | None = search._reranker if reranker is _UNSET else reranker
+            self.search = search
+        else:
+            self._reranker = _resolve_reranker(
+                self.cfg, reranker=reranker, embedder=self.store.embedder
+            )
+            self.search = _HybridSearch(
+                db, self.store, self.cfg, kg=self.kg, reranker=self._reranker
+            )
         self.queue = queue if queue is not None else _JobQueue(db.backend)
         self.extractors = extractors
         self._owns_db = owns_db
@@ -556,7 +960,7 @@ class EmbeddedMemoryClient:
         cfg: AppConfig | None = None,
         default_scope: Any = None,
         embedder: Embedder | None = None,
-        reranker: Reranker | None = None,
+        reranker: Reranker | None = _UNSET,
         extractors: Extractors | None = _UNSET,
     ) -> EmbeddedMemoryClient:
         from gluomem.config.app_config import AppConfig as _AppConfig
@@ -573,6 +977,7 @@ class EmbeddedMemoryClient:
 
         eff_cfg = cfg if cfg is not None else _AppConfig()
         eff_embedder = embedder if embedder is not None else make_embedder(eff_cfg)
+        eff_reranker = _resolve_reranker(eff_cfg, reranker=reranker, embedder=eff_embedder)
         eff_extractors: Extractors | None = (
             make_extractors(eff_cfg) if extractors is _UNSET else extractors
         )
@@ -605,7 +1010,7 @@ class EmbeddedMemoryClient:
             store,
             cfg=eff_cfg,
             default_scope=scope,
-            reranker=reranker,
+            reranker=eff_reranker,
             extractors=eff_extractors,
             owns_db=True,
         )
@@ -713,18 +1118,62 @@ class EmbeddedMemoryClient:
         return self._call(_op)
 
     def enqueue_event(self, *, scope: Any = None, **kwargs: Any) -> JobResponse:
+        # Lazy imports preserve light `gluomem.client` import boundary (no storage/numpy on import).
+        from gluomem.service.jobs import write_transaction
         from gluomem.service.schemas import IngestEventRequest
+        from gluomem.write.outbox import stage_event_outbox
 
         def _op() -> JobResponse:
             eff_scope = self._scope(scope)
             req = IngestEventRequest.model_validate({**kwargs, "async_mode": True})
-            job = self.queue.enqueue(
-                eff_scope,
-                "ingest_event",
-                f"{req.event_id}:{req.revision}",
-                req.model_dump(exclude={"async_mode"}),
-            )
+            with write_transaction(self.db.backend):
+                job = self.queue.enqueue(
+                    eff_scope,
+                    "ingest_event",
+                    f"{req.event_id}:{req.revision}",
+                    req.model_dump(exclude={"async_mode"}),
+                )
+                stage_event_outbox(self.db.backend, req.to_source_event(eff_scope), scope=eff_scope)
             return JobResponse.model_validate(job)
+
+        return self._call(_op)
+
+    def search_outbox(
+        self,
+        query: str,
+        *,
+        limit: int = 10,
+        unconsolidated_only: bool = True,
+        source_ref: str | None = None,
+        scope: Any = None,
+    ) -> OutboxSearchResponse:
+        # Lazy imports preserve light `gluomem.client` import boundary (no storage/numpy on import).
+        from gluomem.service.schemas import OutboxSearchRequest
+        from gluomem.write.outbox import search_episodic_outbox
+
+        def _op() -> OutboxSearchResponse:
+            eff_scope = self._scope(scope)
+            req = OutboxSearchRequest.model_validate(
+                {
+                    "query": query,
+                    "limit": limit,
+                    "unconsolidated_only": unconsolidated_only,
+                    "source_ref": source_ref,
+                }
+            )
+            started = time.perf_counter()
+            raw_hits = search_episodic_outbox(
+                self.db.backend,
+                req.query,
+                scope=eff_scope,
+                limit=req.limit,
+                unconsolidated_only=req.unconsolidated_only,
+                source_ref=req.source_ref,
+            )
+            return OutboxSearchResponse(
+                hits=[OutboxTurnModel.model_validate(hit) for hit in raw_hits],
+                latency_ms=round((time.perf_counter() - started) * 1000, 3),
+            )
 
         return self._call(_op)
 
@@ -737,8 +1186,11 @@ class EmbeddedMemoryClient:
         since: str | None = None,
         until: str | None = None,
         now_iso: str | None = None,
+        kinds: Sequence[MemoryKind] | None = None,
+        token_budget: int | None = None,
         scope: Any = None,
     ) -> RecallResponse:
+        # Lazy imports preserve light `gluomem.client` import boundary (no storage/numpy on import).
         from gluomem.service.schemas import RecallRequest
 
         def _op() -> RecallResponse:
@@ -751,6 +1203,8 @@ class EmbeddedMemoryClient:
                     "since": since,
                     "until": until,
                     "now_iso": now_iso,
+                    "kinds": list(kinds) if kinds is not None else None,
+                    "token_budget": token_budget,
                 }
             )
             if req.profile not in self.cfg.scoring.profiles:
@@ -764,6 +1218,8 @@ class EmbeddedMemoryClient:
                 until=req.until,
                 scope=eff_scope,
                 now_iso=req.now_iso,
+                kinds=req.kinds,
+                token_budget=req.token_budget,
             )
             frames = self._frames([hit.frame for hit in result.hits], eff_scope)
             hits = [
@@ -866,6 +1322,9 @@ class EmbeddedMemoryClient:
                 action=req.action,
                 edited_content=req.edited_content,
                 scope=eff_scope,
+                kg=self.kg,
+                cfg=self.cfg,
+                extractors=self.extractors,
             )
             return ReviewResponse(action=req.action, frame=self._frames([frame], eff_scope)[0])
 
@@ -880,7 +1339,15 @@ class EmbeddedMemoryClient:
         def _op() -> CorrectResponse:
             eff_scope = self._scope(scope)
             req = CorrectRequest.model_validate({"new_content": new_content})
-            result = correct_memory(self.store, frame_id, req.new_content, scope=eff_scope)
+            result = correct_memory(
+                self.store,
+                frame_id,
+                req.new_content,
+                scope=eff_scope,
+                kg=self.kg,
+                cfg=self.cfg,
+                extractors=self.extractors,
+            )
             old, new = self._frames([result.superseded_frame, result.replacement_frame], eff_scope)
             return CorrectResponse(
                 superseded_frame=old,
@@ -1006,6 +1473,458 @@ class EmbeddedMemoryClient:
             job = self.queue.get_job(job_id)
             if job.scope != eff_scope:
                 raise KeyError(job_id)
+            return JobResponse.model_validate(job)
+
+        return self._call(_op)
+
+    def compile_context(
+        self,
+        *,
+        session_key: str | None = None,
+        project_id: str | None = None,
+        l0_token_budget: int = 1200,
+        l1_token_budget: int = 1500,
+        l1_max_lines: int = 200,
+        scope: Any = None,
+    ) -> CompiledContextResponse:
+        # Lazy imports preserve light `gluomem.client` import boundary (no storage/numpy on import).
+        from gluomem.context.compiler import compile_session_context
+        from gluomem.service.schemas import CompileContextRequest
+
+        def _op() -> CompiledContextResponse:
+            eff_scope = self._scope(scope)
+            req = CompileContextRequest.model_validate(
+                {
+                    "session_key": session_key,
+                    "project_id": project_id,
+                    "l0_token_budget": l0_token_budget,
+                    "l1_token_budget": l1_token_budget,
+                    "l1_max_lines": l1_max_lines,
+                }
+            )
+            compiled = compile_session_context(
+                self.store,
+                scope=eff_scope,
+                session_key=req.session_key,
+                project_id=req.project_id,
+                l0_token_budget=req.l0_token_budget,
+                l1_token_budget=req.l1_token_budget,
+                l1_max_lines=req.l1_max_lines,
+            )
+            return CompiledContextResponse.model_validate(compiled)
+
+        return self._call(_op)
+
+    def expand_source(
+        self,
+        *,
+        frame_id: int | None = None,
+        gop_id: str | None = None,
+        source_ref: str | None = None,
+        token_budget: int = 2000,
+        scope: Any = None,
+    ) -> ExpandedSourceResponse:
+        # Lazy imports preserve light `gluomem.client` import boundary (no storage/numpy on import).
+        from gluomem.context.compiler import expand_memory_source
+        from gluomem.service.schemas import ExpandSourceRequest
+
+        def _op() -> ExpandedSourceResponse:
+            eff_scope = self._scope(scope)
+            req = ExpandSourceRequest.model_validate(
+                {
+                    "frame_id": frame_id,
+                    "gop_id": gop_id,
+                    "source_ref": source_ref,
+                    "token_budget": token_budget,
+                }
+            )
+            res = expand_memory_source(
+                self.store,
+                frame_id=req.frame_id,
+                gop_id=req.gop_id,
+                source_ref=req.source_ref,
+                scope=eff_scope,
+                token_budget=req.token_budget,
+            )
+            raw_frames: list[Frame] = []
+            seen_ids: set[int] = set()
+            for unit in res.units:
+                for candidate in (unit["i_frame"], *unit["p_frames"], *unit["b_frames"]):
+                    if candidate.id not in seen_ids:
+                        seen_ids.add(candidate.id)
+                        raw_frames.append(candidate)
+            frame_models = {m.id: m for m in self._frames(raw_frames, eff_scope)}
+            units = [
+                ExpandedUnitModel(
+                    i_frame=frame_models[unit["i_frame"].id],
+                    p_frames=[frame_models[p.id] for p in unit["p_frames"]],
+                    b_frames=[frame_models[b.id] for b in unit["b_frames"]],
+                )
+                for unit in res.units
+            ]
+            return ExpandedSourceResponse(
+                scope=ScopeModel.model_validate(res.scope),
+                frame_id=res.frame_id,
+                gop_id=res.gop_id,
+                source_ref=res.source_ref,
+                units=units,
+                version_lineage=list(res.version_lineage),
+                provenance=[ProvenanceModel.model_validate(p) for p in res.provenance],
+                source_turns=list(res.source_turns),
+                redacted_count=res.redacted_count,
+                rendered_text=res.rendered_text,
+                estimated_tokens=res.estimated_tokens,
+            )
+
+        return self._call(_op)
+
+    def get_working_memory(
+        self, session_key: str = "default", *, scope: Any = None
+    ) -> WorkingMemoryResponse:
+        # Lazy imports preserve light `gluomem.client` import boundary (no storage/numpy on import).
+        from gluomem.context.working_memory import get_working_state
+
+        def _op() -> WorkingMemoryResponse:
+            eff_scope = self._scope(scope)
+            state = get_working_state(self.store, session_key, scope=eff_scope)
+            if state is None:
+                raise KeyError(session_key)
+            return WorkingMemoryResponse.model_validate(state)
+
+        return self._call(_op)
+
+    def upsert_working_memory(
+        self,
+        session_key: str = "default",
+        *,
+        project_id: str | None = None,
+        status: WorkingStatus | None = None,
+        goal: str | None = None,
+        plan_markdown: str | None = None,
+        constraints: Sequence[str] | None = None,
+        add_constraints: Sequence[str] = (),
+        todos: Sequence[dict[str, Any]] | None = None,
+        blockers: Sequence[str] | None = None,
+        handoff_notes: str | None = None,
+        scope: Any = None,
+    ) -> WorkingMemoryResponse:
+        # Lazy imports preserve light `gluomem.client` import boundary (no storage/numpy on import).
+        from gluomem.context.working_memory import upsert_working_state
+        from gluomem.service.schemas import UpsertWorkingMemoryRequest
+
+        def _op() -> WorkingMemoryResponse:
+            eff_scope = self._scope(scope)
+            req = UpsertWorkingMemoryRequest.model_validate(
+                {
+                    "project_id": project_id,
+                    "status": status,
+                    "goal": goal,
+                    "plan_markdown": plan_markdown,
+                    "constraints": list(constraints) if constraints is not None else None,
+                    "add_constraints": list(add_constraints),
+                    "todos": [dict(t) for t in todos] if todos is not None else None,
+                    "blockers": list(blockers) if blockers is not None else None,
+                    "handoff_notes": handoff_notes,
+                }
+            )
+            state = upsert_working_state(
+                self.store,
+                session_key,
+                scope=eff_scope,
+                project_id=req.project_id,
+                status=req.status,
+                goal=req.goal,
+                plan_markdown=req.plan_markdown,
+                constraints=req.constraints,
+                add_constraints=req.add_constraints,
+                todos=req.todos,
+                blockers=req.blockers,
+                handoff_notes=req.handoff_notes,
+            )
+            return WorkingMemoryResponse.model_validate(state)
+
+        return self._call(_op)
+
+    def archive_working_memory(
+        self,
+        session_key: str = "default",
+        *,
+        create_episodic_summary: bool = True,
+        handoff_notes: str | None = None,
+        scope: Any = None,
+    ) -> ArchiveWorkingMemoryResponse:
+        # Lazy imports preserve light `gluomem.client` import boundary (no storage/numpy on import).
+        from gluomem.context.working_memory import archive_working_state
+        from gluomem.service.schemas import ArchiveWorkingMemoryRequest
+
+        def _op() -> ArchiveWorkingMemoryResponse:
+            eff_scope = self._scope(scope)
+            req = ArchiveWorkingMemoryRequest.model_validate(
+                {
+                    "create_episodic_summary": create_episodic_summary,
+                    "handoff_notes": handoff_notes,
+                }
+            )
+            result = archive_working_state(
+                self.store,
+                session_key,
+                scope=eff_scope,
+                create_episodic_summary=req.create_episodic_summary,
+                handoff_notes=req.handoff_notes,
+            )
+            summary_model = (
+                self._frames([result.summary_frame], eff_scope)[0]
+                if result.summary_frame is not None
+                else None
+            )
+            return ArchiveWorkingMemoryResponse(
+                state=WorkingMemoryResponse.model_validate(result.state),
+                summary_frame=summary_model,
+                gop_id=result.gop_id,
+                summary_text=result.summary_text,
+            )
+
+        return self._call(_op)
+
+    def pre_compact(
+        self,
+        session_key: str = "default",
+        *,
+        transcript_tail: str | None = None,
+        scope: Any = None,
+    ) -> WorkingMemoryResponse:
+        # Lazy imports preserve light `gluomem.client` import boundary (no storage/numpy on import).
+        from gluomem.context.working_memory import record_pre_compact
+        from gluomem.service.schemas import PreCompactRequest
+
+        def _op() -> WorkingMemoryResponse:
+            eff_scope = self._scope(scope)
+            req = PreCompactRequest.model_validate({"transcript_tail": transcript_tail})
+            state = record_pre_compact(
+                self.store,
+                session_key,
+                transcript_tail=req.transcript_tail,
+                scope=eff_scope,
+            )
+            return WorkingMemoryResponse.model_validate(state)
+
+        return self._call(_op)
+
+    def post_compact(
+        self,
+        session_key: str = "default",
+        *,
+        token_budget: int = 2400,
+        scope: Any = None,
+    ) -> PostCompactResponse:
+        # Lazy imports preserve light `gluomem.client` import boundary (no storage/numpy on import).
+        from gluomem.context.working_memory import (
+            build_post_compact_reinjection,
+            estimate_tokens,
+        )
+        from gluomem.service.schemas import PostCompactRequest
+
+        def _op() -> PostCompactResponse:
+            eff_scope = self._scope(scope)
+            req = PostCompactRequest.model_validate({"token_budget": token_budget})
+            text = build_post_compact_reinjection(
+                self.store,
+                session_key,
+                scope=eff_scope,
+                token_budget=req.token_budget,
+            )
+            return PostCompactResponse(
+                session_key=session_key,
+                reinjection_text=text,
+                estimated_tokens=estimate_tokens(text),
+            )
+
+        return self._call(_op)
+
+    def record_procedure(
+        self,
+        *,
+        name: str,
+        content: str,
+        trigger_condition: str = "",
+        steps: Sequence[str] = (),
+        pitfalls: Sequence[str] = (),
+        environment: dict[str, Any] | None = None,
+        verified_by_user: bool = False,
+        gop_id: str | None = None,
+        scope: Any = None,
+    ) -> ProcedureResponse:
+        # Lazy imports preserve light `gluomem.client` import boundary (no storage/numpy on import).
+        from gluomem.context.procedures import record_procedure as _record_procedure
+        from gluomem.service.schemas import RecordProcedureRequest
+
+        def _op() -> ProcedureResponse:
+            eff_scope = self._scope(scope)
+            req = RecordProcedureRequest.model_validate(
+                {
+                    "name": name,
+                    "content": content,
+                    "trigger_condition": trigger_condition,
+                    "steps": list(steps),
+                    "pitfalls": list(pitfalls),
+                    "environment": dict(environment or {}),
+                    "verified_by_user": verified_by_user,
+                    "gop_id": gop_id,
+                }
+            )
+            proc = _record_procedure(
+                self.store,
+                name=req.name,
+                content=req.content,
+                trigger_condition=req.trigger_condition,
+                steps=req.steps,
+                pitfalls=req.pitfalls,
+                environment=req.environment,
+                scope=eff_scope,
+                verified_by_user=req.verified_by_user,
+                gop_id=req.gop_id,
+            )
+            return ProcedureResponse.model_validate(proc)
+
+        return self._call(_op)
+
+    def record_procedure_execution(
+        self,
+        frame_id: int,
+        *,
+        action: str = "",
+        expected: str = "",
+        actual: str = "",
+        passed: bool,
+        environment: dict[str, Any] | None = None,
+        observed_at: str | None = None,
+        scope: Any = None,
+    ) -> ProcedureResponse:
+        # Lazy imports preserve light `gluomem.client` import boundary (no storage/numpy on import).
+        from gluomem.context.procedures import (
+            record_procedure_execution as _record_procedure_execution,
+        )
+        from gluomem.service.schemas import RecordProcedureExecutionRequest
+
+        def _op() -> ProcedureResponse:
+            eff_scope = self._scope(scope)
+            req = RecordProcedureExecutionRequest.model_validate(
+                {
+                    "action": action,
+                    "expected": expected,
+                    "actual": actual,
+                    "passed": passed,
+                    "environment": dict(environment or {}),
+                    "observed_at": observed_at,
+                }
+            )
+            proc = _record_procedure_execution(
+                self.store,
+                frame_id,
+                action=req.action,
+                expected=req.expected,
+                actual=req.actual,
+                passed=req.passed,
+                environment=req.environment,
+                scope=eff_scope,
+                observed_at=req.observed_at,
+            )
+            return ProcedureResponse.model_validate(proc)
+
+        return self._call(_op)
+
+    def list_procedures(
+        self,
+        *,
+        statuses: Sequence[VerificationStatus] | None = None,
+        limit: int = 50,
+        scope: Any = None,
+    ) -> ListProceduresResponse:
+        # Lazy imports preserve light `gluomem.client` import boundary (no storage/numpy on import).
+        from gluomem.context.procedures import list_procedures as _list_procedures
+
+        def _op() -> ListProceduresResponse:
+            if not (1 <= limit <= 200):
+                raise ValueError("limit must be between 1 and 200")
+            eff_scope = self._scope(scope)
+            eff_statuses: Sequence[str] = (
+                tuple(statuses) if statuses is not None else ("tested", "supported")
+            )
+            procs = _list_procedures(
+                self.store,
+                statuses=eff_statuses,
+                scope=eff_scope,
+                limit=limit,
+            )
+            return ListProceduresResponse(
+                scope=ScopeModel.model_validate(eff_scope),
+                procedures=[ProcedureResponse.model_validate(p) for p in procs],
+            )
+
+        return self._call(_op)
+
+    def dream_audit(
+        self,
+        *,
+        max_frames: int = 50,
+        fold_p_frames: bool = True,
+        dedup_key: str | None = None,
+        scope: Any = None,
+    ) -> DreamAuditResponse:
+        # Lazy imports preserve light `gluomem.client` import boundary (no storage/numpy on import).
+        from gluomem.context.dream_audit import run_dream_audit
+        from gluomem.service.schemas import DreamAuditRequest
+
+        def _op() -> DreamAuditResponse:
+            eff_scope = self._scope(scope)
+            req = DreamAuditRequest.model_validate(
+                {
+                    "max_frames": max_frames,
+                    "fold_p_frames": fold_p_frames,
+                    "dedup_key": dedup_key,
+                    "async_mode": False,
+                }
+            )
+            report = run_dream_audit(
+                self.store,
+                kg=self.kg,
+                cfg=self.cfg,
+                scope=eff_scope,
+                max_frames=req.max_frames,
+                fold_p_frames=req.fold_p_frames,
+            )
+            return DreamAuditResponse.model_validate(report)
+
+        return self._call(_op)
+
+    def enqueue_dream_audit(
+        self,
+        *,
+        max_frames: int = 50,
+        fold_p_frames: bool = True,
+        dedup_key: str | None = None,
+        scope: Any = None,
+    ) -> JobResponse:
+        # Lazy imports preserve light `gluomem.client` import boundary (no storage/numpy on import).
+        from gluomem.service.schemas import DreamAuditRequest
+        from gluomem.timeutil import now_utc_iso
+
+        def _op() -> JobResponse:
+            eff_scope = self._scope(scope)
+            req = DreamAuditRequest.model_validate(
+                {
+                    "max_frames": max_frames,
+                    "fold_p_frames": fold_p_frames,
+                    "dedup_key": dedup_key,
+                    "async_mode": True,
+                }
+            )
+            key = req.dedup_key or f"dream_audit:{now_utc_iso()}"
+            payload: dict[str, Any] = {
+                "max_frames": req.max_frames,
+                "fold_p_frames": req.fold_p_frames,
+            }
+            job = self.queue.enqueue(eff_scope, "dream_audit", key, payload)
             return JobResponse.model_validate(job)
 
         return self._call(_op)

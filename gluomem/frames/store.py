@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, assert_never
 
 import numpy as np
 
@@ -45,8 +45,16 @@ _COLUMNS = (
     "id, frame_type, gop_id, t, base_frame_id, content, importance, "
     "source, trust, access_count, created_at, event_time, last_accessed, "
     "tenant_id, principal_id, namespace, kind, status, confidence, "
-    "superseded_by, supersedes, expires_at, pinned, verified_by_user, content_hash"
+    "superseded_by, supersedes, conflicts_with, expires_at, pinned, "
+    "verified_by_user, content_hash"
 )
+
+
+def _chunk_text(text: str, cfg: ChunkingConfig) -> list[Chunk]:
+    """Return a single whole-text chunk when chunking is disabled, else delegate to ``chunk``."""
+    if not cfg.enabled:
+        return [Chunk(content=text, char_start=0, char_end=len(text))]
+    return chunk(text, cfg)
 
 
 @dataclass
@@ -78,6 +86,7 @@ class Frame:
     pinned: bool = False
     verified_by_user: bool = False
     content_hash: str | None = None
+    conflicts_with: int | None = None
 
     @property
     def scope(self) -> MemoryScope:
@@ -230,15 +239,18 @@ class FrameStore:
             text = frame.indexable_text
             fvec = embedder.embed(text)
             assert_dim(fvec, embedder.dim)
-            chunks = chunk(text, cfg)
-            cvecs = embedder.embed_batch([c.content for c in chunks])
-            if len(cvecs) != len(chunks):
-                raise RuntimeError(
-                    f"embed_batch returned {len(cvecs)} vectors for "
-                    f"{len(chunks)} chunks; rebuild aborted"
-                )
-            for cv in cvecs:
-                assert_dim(cv, embedder.dim)
+            chunks = _chunk_text(text, cfg)
+            if len(chunks) == 1 and chunks[0].content == text and fvec is not None:
+                cvecs = [fvec]
+            else:
+                cvecs = embedder.embed_batch([c.content for c in chunks])
+                if len(cvecs) != len(chunks):
+                    raise RuntimeError(
+                        f"embed_batch returned {len(cvecs)} vectors for "
+                        f"{len(chunks)} chunks; rebuild aborted"
+                    )
+                for cv in cvecs:
+                    assert_dim(cv, embedder.dim)
             prepared.append(
                 (
                     frame.id,
@@ -312,6 +324,7 @@ class FrameStore:
         deduplicate: bool = True,
         scope_wide: bool = False,
         prepared: _PreparedIndex | None = None,
+        conflicts_with: int | None = None,
     ) -> Frame:
         """Create an indexed I-frame, optionally deduplicating within a GOP or scope."""
         eff_scope = self._eff_scope(scope)
@@ -339,6 +352,7 @@ class FrameStore:
             source=source,
             trust=trust,
             confidence=confidence,
+            conflicts_with=conflicts_with,
             expires_at=expires_at,
             pinned=pinned,
             verified_by_user=verified_by_user,
@@ -365,12 +379,14 @@ class FrameStore:
         expires_at: str | None = None,
         pinned: bool = False,
         verified_by_user: bool = False,
+        prepared: _PreparedIndex | None = None,
     ) -> Frame:
         """Create a P-frame (delta attached to ``base_id`` in the same scope)."""
         eff_scope = self._eff_scope(scope)
         self.get_frame(base_id, scope=eff_scope)
         return self._insert_indexed(
             index_text=content,
+            prepared=prepared,
             scope=eff_scope,
             gop=gop,
             frame_type="P",
@@ -692,16 +708,15 @@ class FrameStore:
             return
         eff_scope = self._eff_scope(scope)
         marks = ",".join("?" * len(frame_ids))
-        now_expr = (
-            "CURRENT_TIMESTAMP::text" if self._backend.dialect == "postgres" else "datetime('now')"
-        )
+        now_s = now_utc_iso()
         with self._db.transaction():
             self._backend.execute(
                 f"UPDATE memory_frames "
-                f"SET access_count = access_count + 1, last_accessed = {now_expr} "
+                f"SET access_count = access_count + 1, last_accessed = ? "
                 f"WHERE id IN ({marks}) "
                 f"AND {scope_sql()}",
                 [
+                    now_s,
                     *frame_ids,
                     *eff_scope.as_tuple(),
                 ],
@@ -715,7 +730,7 @@ class FrameStore:
         scope: MemoryScope | None = None,
         now_iso: str | None = None,
     ) -> tuple[Frame | None, list[Frame]]:
-        """Return ``(latest_i_frame, p_frames_since_latest_i)`` for ``(scope, gop)``."""
+        """Return ``(latest_i_frame, p_frames_for_latest_i)`` for ``(scope, gop)``."""
         eff_scope = self._eff_scope(scope)
         eff_now = utc_key(now_iso) if now_iso is not None else now_utc_iso()
         elig_clause = "" if include_ineligible else f" AND {eligible_sql()}"
@@ -737,7 +752,7 @@ class FrameStore:
         p_rows = self._backend.fetchall(
             f"SELECT {_COLUMNS} FROM memory_frames "
             f"WHERE {scope_sql()} "
-            f"AND gop_id = ? AND frame_type = 'P' AND id > ?{elig_clause} "
+            f"AND gop_id = ? AND frame_type = 'P' AND base_frame_id = ?{elig_clause} "
             "ORDER BY id ASC",
             (
                 *eff_scope.as_tuple(),
@@ -747,6 +762,67 @@ class FrameStore:
             ),
         )
         return latest_i, [self._row_to_frame(r) for r in p_rows]
+
+    def reconstruct_gop_units(
+        self,
+        gop: str,
+        *,
+        include_ineligible: bool = False,
+        scope: MemoryScope | None = None,
+        now_iso: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return all I-frames in ``(scope, gop)`` with their P-refinements and B-corrections."""
+        eff_scope = self._eff_scope(scope)
+        eff_now = utc_key(now_iso) if now_iso is not None else now_utc_iso()
+        elig_clause = "" if include_ineligible else f" AND {eligible_sql()}"
+        elig_params: tuple[str, ...] = () if include_ineligible else (eff_now,)
+        rows = self._backend.fetchall(
+            f"SELECT {_COLUMNS} FROM memory_frames "
+            f"WHERE {scope_sql()} AND gop_id = ?{elig_clause} "
+            "ORDER BY id ASC",
+            (*eff_scope.as_tuple(), gop, *elig_params),
+        )
+        frames = [self._row_to_frame(r) for r in rows]
+        i_frames: list[Frame] = []
+        p_by_base: dict[int, list[Frame]] = {}
+        b_frames: list[tuple[Frame, set[int]]] = []
+        for frame in frames:
+            match frame.frame_type:
+                case "I":
+                    i_frames.append(frame)
+                case "P":
+                    if frame.base_frame_id is not None:
+                        p_by_base.setdefault(frame.base_frame_id, []).append(frame)
+                case "B":
+                    refs: set[int] = set()
+                    if frame.base_frame_id is not None:
+                        refs.add(frame.base_frame_id)
+                    try:
+                        decoded = json.loads(frame.content)
+                        raw_refs = decoded.get("references") if isinstance(decoded, dict) else None
+                        if isinstance(raw_refs, list):
+                            for ref_id in raw_refs:
+                                if isinstance(ref_id, int):
+                                    refs.add(ref_id)
+                    except (json.JSONDecodeError, TypeError, ValueError):
+                        pass
+                    b_frames.append((frame, refs))
+                case _ as unreachable:
+                    assert_never(unreachable)
+
+        units: list[dict[str, Any]] = []
+        for i_frame in i_frames:
+            attached_p = p_by_base.get(i_frame.id, [])
+            unit_ids = {i_frame.id, *(p.id for p in attached_p)}
+            attached_b = [b for b, refs in b_frames if refs & unit_ids]
+            units.append(
+                {
+                    "i_frame": i_frame,
+                    "p_frames": attached_p,
+                    "b_frames": attached_b,
+                }
+            )
+        return units
 
     def compact(
         self,
@@ -874,7 +950,7 @@ class FrameStore:
         """Inspect whether ``frame_id`` has complete, current search projections."""
         frame = self.get_frame(frame_id, scope=scope)
         expected_text = frame.indexable_text
-        expected_chunks = len(chunk(expected_text, self._chunking))
+        expected_chunks = len(_chunk_text(expected_text, self._chunking))
 
         fts_text = self._fts.get_text(frame_id)
         fts_current = fts_text == expected_text
@@ -943,15 +1019,18 @@ class FrameStore:
         """Compute embeddings outside any DB transaction."""
         frame_vec = self._embedder.embed(text)
         assert_dim(frame_vec, self._embedder.dim)
-        chunks = chunk(text, self._chunking)
-        chunk_vecs = self._embedder.embed_batch([c.content for c in chunks])
-        if len(chunk_vecs) != len(chunks):
-            raise RuntimeError(
-                f"embed_batch returned {len(chunk_vecs)} vectors for "
-                f"{len(chunks)} chunks; index not written"
-            )
-        for cv in chunk_vecs:
-            assert_dim(cv, self._embedder.dim)
+        chunks = _chunk_text(text, self._chunking)
+        if len(chunks) == 1 and chunks[0].content == text and frame_vec is not None:
+            chunk_vecs = [frame_vec]
+        else:
+            chunk_vecs = self._embedder.embed_batch([c.content for c in chunks])
+            if len(chunk_vecs) != len(chunks):
+                raise RuntimeError(
+                    f"embed_batch returned {len(chunk_vecs)} vectors for "
+                    f"{len(chunks)} chunks; index not written"
+                )
+            for cv in chunk_vecs:
+                assert_dim(cv, self._embedder.dim)
         return _PreparedIndex(
             text=text,
             frame_vec=frame_vec,
@@ -1051,6 +1130,7 @@ class FrameStore:
         confidence: float = 1.0,
         superseded_by: int | None = None,
         supersedes: int | None = None,
+        conflicts_with: int | None = None,
         expires_at: str | None = None,
         pinned: bool = False,
         verified_by_user: bool = False,
@@ -1073,7 +1153,7 @@ class FrameStore:
         common_cols = (
             "tenant_id, principal_id, namespace, frame_type, gop_id, t, "
             "base_frame_id, content, kind, status, importance, source, trust, "
-            "confidence, superseded_by, supersedes, expires_at, pinned, "
+            "confidence, superseded_by, supersedes, conflicts_with, expires_at, pinned, "
             "verified_by_user, event_time, content_hash"
         )
         common_vals = (
@@ -1091,6 +1171,7 @@ class FrameStore:
             float(confidence),
             superseded_by,
             supersedes,
+            conflicts_with,
             expires_at_s,
             1 if pinned else 0,
             1 if verified_by_user else 0,

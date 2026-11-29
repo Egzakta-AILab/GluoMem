@@ -11,9 +11,10 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from gluomem.config.app_config import AppConfig
+from gluomem.context.dream_audit import run_dream_audit
 from gluomem.frames.eligibility import is_recall_eligible
 from gluomem.frames.expiry import sweep_expired_episodes
 from gluomem.frames.generation import current_scope_generation
@@ -31,6 +32,7 @@ from gluomem.service.jobs import (
 from gluomem.service.readiness import record_worker_poll
 from gluomem.service.schemas import IngestEventRequest
 from gluomem.storage.db import MindDB
+from gluomem.storage.postgres_backend import PostgresBackend, PostgresConnectionPool
 from gluomem.storage.scope import scope_sql
 from gluomem.timeutil import now_utc_iso
 from gluomem.write.cognify import link_and_retire_resolved, resolve_cognify_result
@@ -40,6 +42,9 @@ from gluomem.write.events import (
     ingest_source_event,
     prepare_source_event,
 )
+
+if TYPE_CHECKING:
+    from gluomem.storage.backend import DatabaseBackend
 
 _LOG = logging.getLogger(__name__)
 
@@ -64,6 +69,7 @@ class MemoryWorker:
         lease_seconds: float = 60.0,
         retry_backoff_seconds: float = 5.0,
         should_pause: Callable[[], bool] | None = None,
+        pool: PostgresConnectionPool | None = None,
     ) -> None:
         self._db = db
         self._store = store
@@ -77,11 +83,13 @@ class MemoryWorker:
             raise ValueError("lease_seconds must be finite and positive")
         self._retry_backoff_seconds = float(retry_backoff_seconds)
         self._should_pause = should_pause
+        self._pool = pool
         self._handlers: dict[str, JobHandler] = {
             "ingest_event": self._handle_ingest_event,
             "cognify_frame": self._handle_cognify_frame,
             "compact_gop": self._handle_compact_gop,
             "sweep_expired": self._handle_sweep_expired,
+            "dream_audit": self._handle_dream_audit,
         }
         self.stop_event = threading.Event()
 
@@ -126,43 +134,100 @@ class MemoryWorker:
             now_iso=now_iso,
         )
 
+    def _heartbeat_tick(self, hb_backend: DatabaseBackend, job: MemoryJob) -> None:
+        queue = JobQueue(hb_backend)
+        renewed: Any = queue.renew_lease(
+            job.id,
+            self._worker_id,
+            attempt_count=job.attempt_count,
+            lease_seconds=self._lease_seconds,
+        )
+        if renewed is False:
+            raise LeaseLostError(f"job {job.id} lease attempt {job.attempt_count} lost")
+        record_worker_poll(hb_backend)
+
     @contextmanager
-    def _lease_heartbeat(self, job: MemoryJob, *, now_iso: str | None = None) -> Iterator[None]:
-        """Renew through a dedicated connection while external computation is blocked."""
-        if now_iso is not None or str(self._db.path) == ":memory:":
+    def _lease_heartbeat(
+        self,
+        job: MemoryJob,
+        *,
+        now_iso: str | None = None,
+    ) -> Iterator[None]:
+        """Renew through a pooled or dedicated connection while external computation is blocked."""
+        if now_iso is not None or (self._pool is None and str(self._db.path) == ":memory:"):
             yield
             return
         stopped = threading.Event()
         failures: list[Exception] = []
+        interval = min(10.0, self._lease_seconds / 3)
+        safety_margin = max(interval, self._lease_seconds - interval)
 
         def renew() -> None:
-            from gluomem.storage.postgres_backend import PostgresBackend
-
-            backend = self._db.backend
+            handle: MindDB | None = None
+            last_success = time.monotonic()
+            consecutive_failures = 0
             try:
-                handle = (
-                    MindDB(
-                        dim=self._db.dim,
-                        backend_type="postgres",
-                        dsn=backend.dsn,
-                        postgres_schema=backend.postgres_schema,
-                    )
-                    if isinstance(backend, PostgresBackend)
-                    else MindDB(self._db.path, dim=self._db.dim)
-                )
-                with handle:
-                    queue = JobQueue(handle.backend)
-                    while not stopped.wait(min(10.0, self._lease_seconds / 3)):
-                        queue.renew_lease(
+                while not stopped.wait(interval):
+                    try:
+                        if self._pool is not None:
+                            with self._pool.connection() as conn:
+                                hb_backend = PostgresBackend(
+                                    self._pool.dsn,
+                                    dim=self._pool.dim,
+                                    postgres_schema=self._pool.postgres_schema,
+                                    conn=conn,
+                                    verify_schema=False,
+                                    owns_connection=False,
+                                )
+                                self._heartbeat_tick(hb_backend, job)
+                        else:
+                            if handle is None:
+                                backend = self._db.backend
+                                handle = (
+                                    MindDB(
+                                        dim=self._db.dim,
+                                        backend_type="postgres",
+                                        dsn=backend.dsn,
+                                        postgres_schema=backend.postgres_schema,
+                                        verify_schema=False,
+                                    )
+                                    if isinstance(backend, PostgresBackend)
+                                    else MindDB(self._db.path, dim=self._db.dim)
+                                )
+                            self._heartbeat_tick(handle.backend, job)
+                        consecutive_failures = 0
+                        last_success = time.monotonic()
+                    except LeaseLostError as exc:
+                        failures.append(exc)
+                        stopped.set()
+                        break
+                    except Exception as exc:
+                        consecutive_failures += 1
+                        if handle is not None:
+                            try:
+                                handle.close()
+                            except Exception:
+                                pass
+                            handle = None
+                        elapsed = time.monotonic() - last_success
+                        if elapsed >= safety_margin:
+                            failures.append(exc)
+                            stopped.set()
+                            break
+                        _LOG.warning(
+                            "Transient lease heartbeat error for job %s (attempt %s, failure %d); "
+                            "retrying",
                             job.id,
-                            self._worker_id,
-                            attempt_count=job.attempt_count,
-                            lease_seconds=self._lease_seconds,
+                            job.attempt_count,
+                            consecutive_failures,
+                            exc_info=True,
                         )
-                        record_worker_poll(handle.backend)
-            except Exception as exc:
-                failures.append(exc)
-                stopped.set()
+            finally:
+                if handle is not None:
+                    try:
+                        handle.close()
+                    except Exception:
+                        pass
 
         thread = threading.Thread(target=renew, name=f"gluomem-lease-{job.id}", daemon=True)
         thread.start()
@@ -285,26 +350,21 @@ class MemoryWorker:
             now_iso=str(now_iso) if now_iso is not None else None,
         )
 
-    def run_once(self, *, now_iso: str | None = None) -> MemoryJob | None:
-        """Execute one leased job; Phase 1 runs outside DB lock, Phase 2 commits atomically."""
-        if self._db.meta_get("operations.restore_state") not in (None, "reconciled"):
-            raise RuntimeError("restore reconciliation required before processing")
-        if self._should_pause is not None and self._should_pause():
-            return None
-        try:
-            job = self._queue.lease_next(
-                self._worker_id, lease_seconds=self._lease_seconds, now_iso=now_iso
-            )
-        except ValueError:
-            _LOG.exception(
-                "Invalid job payload dead-lettered",
-                extra={"event": "job_invalid_payload", "worker_id": self._worker_id},
-            )
-            return None
-        record_worker_poll(self._db.backend, now_iso=now_iso)
-        if job is None:
-            return None
+    def _handle_dream_audit(self, job: MemoryJob) -> None:
+        max_frames = int(job.payload.get("max_frames", 50))
+        fold_p_frames = bool(job.payload.get("fold_p_frames", True))
+        run_dream_audit(
+            self._store,
+            kg=self._kg,
+            cfg=self._cfg,
+            scope=job.scope,
+            max_frames=max_frames,
+            fold_p_frames=fold_p_frames,
+        )
 
+    def _execute_leased_job(
+        self, job: MemoryJob, *, now_iso: str | None = None
+    ) -> MemoryJob | None:
         started = time.perf_counter()
         log_ctx: dict[str, Any] = {
             "job_id": job.id,
@@ -425,12 +485,33 @@ class MemoryWorker:
             )
             return None
 
+    def run_once(self, *, now_iso: str | None = None) -> MemoryJob | None:
+        """Execute one leased job; Phase 1 runs outside DB lock, Phase 2 commits atomically."""
+        if self._db.meta_get("operations.restore_state") not in (None, "reconciled"):
+            raise RuntimeError("restore reconciliation required before processing")
+        if self._should_pause is not None and self._should_pause():
+            return None
+        try:
+            job = self._queue.lease_next(
+                self._worker_id, lease_seconds=self._lease_seconds, now_iso=now_iso
+            )
+        except ValueError:
+            _LOG.exception(
+                "Invalid job payload dead-lettered",
+                extra={"event": "job_invalid_payload", "worker_id": self._worker_id},
+            )
+            return None
+        record_worker_poll(self._db.backend, now_iso=now_iso)
+        if job is None:
+            return None
+        return self._execute_leased_job(job, now_iso=now_iso)
+
     def run_until_empty(
         self, *, max_jobs: int = 100, now_iso: str | None = None
     ) -> list[MemoryJob]:
         """Run jobs sequentially until no eligible queued jobs remain or ``max_jobs`` is reached."""
         processed: list[MemoryJob] = []
-        for _ in range(max_jobs):
+        while len(processed) < max_jobs:
             res = self.run_once(now_iso=now_iso)
             if res is None:
                 break

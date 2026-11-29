@@ -155,6 +155,8 @@ class FakeExtractors:
                 continue
             m = _LINE_PREFIX_RE.match(line)
             if m is not None:
+                if m.group("speaker").strip().lower() == "assistant":
+                    continue
                 mid: str | None = m.group("mid").strip() or None
                 body = m.group("body").strip()
             else:

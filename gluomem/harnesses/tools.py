@@ -5,12 +5,12 @@ from __future__ import annotations
 import hashlib
 import json
 import uuid
-from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Literal, Protocol, assert_never, runtime_checkable
 
 from gluomem.storage.scope import MEMORY_KINDS, MemoryKind, MemoryScope
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
 
     from gluomem.client.models import (
         CorrectResponse,
@@ -19,6 +19,29 @@ if TYPE_CHECKING:
         MemoryFrameModel,
         RecallResponse,
     )
+
+WorkingStateAction = Literal["get", "upsert", "archive", "pre_compact", "post_compact"]
+_WORKING_STATE_ACTIONS: tuple[WorkingStateAction, ...] = (
+    "get",
+    "upsert",
+    "archive",
+    "pre_compact",
+    "post_compact",
+)
+
+
+def _parse_working_state_action(raw: str) -> WorkingStateAction:
+    if raw == "get":
+        return "get"
+    if raw == "upsert":
+        return "upsert"
+    if raw == "archive":
+        return "archive"
+    if raw == "pre_compact":
+        return "pre_compact"
+    if raw == "post_compact":
+        return "post_compact"
+    raise ValueError(f"Unsupported working state action: {raw!r}")
 
 
 @runtime_checkable
@@ -34,6 +57,8 @@ class MemoryClientProtocol(Protocol):
         since: str | None = None,
         until: str | None = None,
         now_iso: str | None = None,
+        kinds: Sequence[MemoryKind] | None = None,
+        token_budget: int | None = None,
         scope: Any = None,
     ) -> RecallResponse: ...
 
@@ -68,7 +93,7 @@ TOOL_SPECS: tuple[dict[str, Any], ...] = (
                 },
                 "profile": {
                     "type": "string",
-                    "description": "Scoring profile (e.g. balanced, precision).",
+                    "description": "Scoring profile (balanced, recent, important, connected).",
                     "default": "balanced",
                 },
                 "since": {
@@ -78,6 +103,18 @@ TOOL_SPECS: tuple[dict[str, Any], ...] = (
                 "until": {
                     "type": "string",
                     "description": "Optional ISO-8601 upper bound on event_time.",
+                },
+                "kinds": {
+                    "type": "array",
+                    "items": {"type": "string", "enum": list(MEMORY_KINDS)},
+                    "description": "Optional list of memory kinds to restrict results to.",
+                },
+                "token_budget": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": (
+                        "Optional maximum token budget for packing complete memory hits."
+                    ),
                 },
             },
             "required": ["query"],
@@ -186,6 +223,162 @@ TOOL_SPECS: tuple[dict[str, Any], ...] = (
 )
 
 
+EXTENDED_TOOL_SPECS: tuple[dict[str, Any], ...] = (
+    {
+        "name": "memory_compile_context",
+        "description": (
+            "Compile the KV-cache-frozen L0 core memory, compact L1 signpost directory, "
+            "and active session working block with a deterministic prefix_sha256."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "session_key": {
+                    "type": "string",
+                    "description": "Optional working-memory session key to include.",
+                },
+                "project_id": {
+                    "type": "string",
+                    "description": "Optional project filter for L1 session signposts.",
+                },
+                "l0_token_budget": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "default": 1200,
+                    "description": "Token budget for L0 pinned/preference facts.",
+                },
+                "l1_token_budget": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "default": 1500,
+                    "description": "Token budget for L1 signpost index.",
+                },
+                "l1_max_lines": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "default": 200,
+                    "description": "Maximum number of lines in the L1 signpost index.",
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "memory_expand_source",
+        "description": (
+            "L2 progressive drill-down: reconstruct I+P+B units, safe lineage, provenance, "
+            "and non-retracted source turns for a frame_id, gop_id, or source_ref."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "frame_id": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Optional memory frame ID to expand.",
+                },
+                "gop_id": {
+                    "type": "string",
+                    "description": "Optional session GOP identifier to expand.",
+                },
+                "source_ref": {
+                    "type": "string",
+                    "description": "Optional source_ref URI to expand.",
+                },
+                "token_budget": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "default": 2000,
+                    "description": "Token budget for rendered expansion text.",
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "memory_record_procedure",
+        "description": (
+            "Record or update a procedural skill with trigger condition, steps, pitfalls, "
+            "and environment metadata (starts as hypothesis until verified)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "description": "Unique procedure name within the active scope.",
+                },
+                "content": {
+                    "type": "string",
+                    "description": "Self-contained procedure description.",
+                },
+                "trigger_condition": {
+                    "type": "string",
+                    "description": "When this procedure applies.",
+                    "default": "",
+                },
+                "steps": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Ordered procedural steps.",
+                },
+                "pitfalls": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Known pitfalls or counterexamples.",
+                },
+                "environment": {
+                    "type": "object",
+                    "description": "Environment constraints (e.g. os, runtime, tool versions).",
+                },
+                "gop_id": {
+                    "type": "string",
+                    "description": "Optional session GOP identifier.",
+                },
+            },
+            "required": ["name", "content"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "memory_working_state",
+        "description": (
+            "Read, update, archive, or run compaction hooks on scoped session working memory "
+            "(goal, constraints, todos, blockers, plan, and handoff notes)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": list(_WORKING_STATE_ACTIONS),
+                    "description": "Working memory operation to perform.",
+                },
+                "session_key": {
+                    "type": "string",
+                    "default": "default",
+                    "description": "Working memory session key.",
+                },
+                "project_id": {"type": "string"},
+                "status": {"type": "string", "enum": ["active", "archived"]},
+                "goal": {"type": "string"},
+                "plan_markdown": {"type": "string"},
+                "constraints": {"type": "array", "items": {"type": "string"}},
+                "add_constraints": {"type": "array", "items": {"type": "string"}},
+                "todos": {"type": "array", "items": {"type": "object"}},
+                "blockers": {"type": "array", "items": {"type": "string"}},
+                "handoff_notes": {"type": "string"},
+                "create_episodic_summary": {"type": "boolean", "default": True},
+                "transcript_tail": {"type": "string"},
+                "token_budget": {"type": "integer", "minimum": 1, "default": 2400},
+            },
+            "required": ["action"],
+            "additionalProperties": False,
+        },
+    },
+)
+
+
 class MemoryToolPack:
     """Universal agentic tool adapter over ``EmbeddedMemoryClient`` or ``GluoMemClient``."""
 
@@ -194,12 +387,34 @@ class MemoryToolPack:
         client: MemoryClientProtocol,
         *,
         default_scope: MemoryScope | dict[str, str] | None = None,
+        include_extended_tools: bool = False,
+        require_forget_confirmation: bool = False,
     ) -> None:
         self._client = client
         self._default_scope = default_scope
+        self._include_extended_tools = include_extended_tools
+        self._require_forget_confirmation = require_forget_confirmation
 
     def _eff_scope(self) -> Any:
         return self._default_scope
+
+    def _active_specs(self) -> list[dict[str, Any]]:
+        specs: list[dict[str, Any]] = []
+        for spec in TOOL_SPECS:
+            if spec["name"] == "memory_forget" and self._require_forget_confirmation:
+                schema = dict(spec["inputSchema"])
+                props = dict(schema["properties"])
+                props["confirm"] = {
+                    "type": "boolean",
+                    "description": "Must be set to true to confirm irreversible erasure.",
+                }
+                schema["properties"] = props
+                specs.append({**spec, "inputSchema": schema})
+            else:
+                specs.append(dict(spec))
+        if self._include_extended_tools:
+            specs.extend(dict(spec) for spec in EXTENDED_TOOL_SPECS)
+        return specs
 
     def memory_recall(
         self,
@@ -209,16 +424,22 @@ class MemoryToolPack:
         profile: str = "balanced",
         since: str | None = None,
         until: str | None = None,
+        kinds: Sequence[MemoryKind] | None = None,
+        token_budget: int | None = None,
     ) -> dict[str, Any]:
         """Search scoped memory for relevant frames."""
-        resp = self._client.recall(
-            query,
-            k=k,
-            profile=profile,
-            since=since,
-            until=until,
-            scope=self._eff_scope(),
-        )
+        recall_kwargs: dict[str, Any] = {
+            "k": k,
+            "profile": profile,
+            "since": since,
+            "until": until,
+            "scope": self._eff_scope(),
+        }
+        if kinds is not None:
+            recall_kwargs["kinds"] = list(kinds)
+        if token_budget is not None:
+            recall_kwargs["token_budget"] = token_budget
+        resp = self._client.recall(query, **recall_kwargs)
         return resp.model_dump(mode="json")
 
     def memory_remember(
@@ -230,22 +451,26 @@ class MemoryToolPack:
         event_id: str | None = None,
         pinned: bool = False,
         require_review: bool = False,
+        conflicts_with: int | None = None,
     ) -> dict[str, Any]:
         """Store an explicit or extracted memory statement with provenance."""
         eff_event_id = event_id or (
             "mem-"
             + hashlib.sha256(f"{source_ref}:{content}:{uuid.uuid4().hex}".encode()).hexdigest()[:16]
         )
-        resp = self._client.ingest_event(
-            event_id=eff_event_id,
-            source_type="tool_output",
-            source_ref=source_ref,
-            content=content,
-            kind=kind or "fact",
-            pinned=False,
-            require_review=True,
-            scope=self._eff_scope(),
-        )
+        kwargs: dict[str, Any] = {
+            "event_id": eff_event_id,
+            "source_type": "tool_output",
+            "source_ref": source_ref,
+            "content": content,
+            "kind": kind or "fact",
+            "pinned": False,
+            "require_review": True,
+            "scope": self._eff_scope(),
+        }
+        if conflicts_with is not None:
+            kwargs["conflicts_with"] = conflicts_with
+        resp = self._client.ingest_event(**kwargs)
         return resp.model_dump(mode="json")
 
     def memory_correct(
@@ -256,7 +481,7 @@ class MemoryToolPack:
         """Propose a correction for review without minting a user-confirmed receipt.
 
         The original remains intact. A host must explicitly apply the correction after
-        authentic user confirmation via the privileged client's ``correct_memory`` API.
+        authentic user confirmation via ``review_memory`` or ``correct_memory``.
         """
         chain = self._client.get_lineage(frame_id, scope=self._eff_scope())
         original = next(frame for frame in chain if frame.id == frame_id)
@@ -264,14 +489,23 @@ class MemoryToolPack:
             new_content,
             kind=original.kind,
             source_ref=f"agent:correction:{frame_id}",
+            conflicts_with=frame_id,
         )
         return {"frame_id": frame_id, "requires_review": True, **proposal}
 
     def memory_forget(
         self,
         frame_id: int,
+        *,
+        confirm: bool | None = None,
     ) -> dict[str, Any]:
         """Hard-delete a memory frame and record a replay-suppression tombstone."""
+        if self._require_forget_confirmation and confirm is not True:
+            return {
+                "staged_for_confirmation": True,
+                "frame_id": frame_id,
+                "deleted": False,
+            }
         resp = self._client.forget_memory(
             frame_id,
             scope=self._eff_scope(),
@@ -298,9 +532,140 @@ class MemoryToolPack:
         """Export all active memories, provenance, and review queue for a scope."""
         return self._client.export_memories(scope=self._eff_scope())
 
+    def memory_compile_context(
+        self,
+        *,
+        session_key: str | None = None,
+        project_id: str | None = None,
+        l0_token_budget: int = 1200,
+        l1_token_budget: int = 1500,
+        l1_max_lines: int = 200,
+    ) -> dict[str, Any]:
+        """Compile L0 core, L1 signposts, and working state with prefix_sha256."""
+        client: Any = self._client
+        resp = client.compile_context(
+            session_key=session_key,
+            project_id=project_id,
+            l0_token_budget=l0_token_budget,
+            l1_token_budget=l1_token_budget,
+            l1_max_lines=l1_max_lines,
+            scope=self._eff_scope(),
+        )
+        return resp.model_dump(mode="json")
+
+    def memory_expand_source(
+        self,
+        *,
+        frame_id: int | None = None,
+        gop_id: str | None = None,
+        source_ref: str | None = None,
+        token_budget: int = 2000,
+    ) -> dict[str, Any]:
+        """Expand L2 units, safe lineage, provenance, and non-retracted source turns."""
+        client: Any = self._client
+        resp = client.expand_source(
+            frame_id=frame_id,
+            gop_id=gop_id,
+            source_ref=source_ref,
+            token_budget=token_budget,
+            scope=self._eff_scope(),
+        )
+        return resp.model_dump(mode="json")
+
+    def memory_working_state(
+        self,
+        action: WorkingStateAction,
+        *,
+        session_key: str = "default",
+        project_id: str | None = None,
+        status: Literal["active", "archived"] | None = None,
+        goal: str | None = None,
+        plan_markdown: str | None = None,
+        constraints: Sequence[str] | None = None,
+        add_constraints: Sequence[str] = (),
+        todos: Sequence[dict[str, Any]] | None = None,
+        blockers: Sequence[str] | None = None,
+        handoff_notes: str | None = None,
+        create_episodic_summary: bool = True,
+        transcript_tail: str | None = None,
+        token_budget: int = 2400,
+    ) -> dict[str, Any]:
+        """Get, upsert, archive, or run pre/post compaction on scoped working memory."""
+        client: Any = self._client
+        eff_action = _parse_working_state_action(action)
+        match eff_action:
+            case "get":
+                resp = client.get_working_memory(session_key, scope=self._eff_scope())
+                return resp.model_dump(mode="json")
+            case "upsert":
+                resp = client.upsert_working_memory(
+                    session_key,
+                    project_id=project_id,
+                    status=status,
+                    goal=goal,
+                    plan_markdown=plan_markdown,
+                    constraints=constraints,
+                    add_constraints=add_constraints,
+                    todos=todos,
+                    blockers=blockers,
+                    handoff_notes=handoff_notes,
+                    scope=self._eff_scope(),
+                )
+                return resp.model_dump(mode="json")
+            case "archive":
+                resp = client.archive_working_memory(
+                    session_key,
+                    create_episodic_summary=create_episodic_summary,
+                    handoff_notes=handoff_notes,
+                    scope=self._eff_scope(),
+                )
+                return resp.model_dump(mode="json")
+            case "pre_compact":
+                resp = client.pre_compact(
+                    session_key,
+                    transcript_tail=transcript_tail,
+                    scope=self._eff_scope(),
+                )
+                return resp.model_dump(mode="json")
+            case "post_compact":
+                resp = client.post_compact(
+                    session_key,
+                    token_budget=token_budget,
+                    scope=self._eff_scope(),
+                )
+                return resp.model_dump(mode="json")
+            case _ as unreachable:
+                assert_never(unreachable)
+
+    def memory_record_procedure(
+        self,
+        *,
+        name: str,
+        content: str,
+        trigger_condition: str = "",
+        steps: Sequence[str] = (),
+        pitfalls: Sequence[str] = (),
+        environment: dict[str, Any] | None = None,
+        gop_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Record or update an unverified procedural hypothesis in the active scope."""
+        client: Any = self._client
+        resp = client.record_procedure(
+            name=name,
+            content=content,
+            trigger_condition=trigger_condition,
+            steps=list(steps),
+            pitfalls=list(pitfalls),
+            environment=dict(environment or {}),
+            verified_by_user=False,
+            gop_id=gop_id,
+            scope=self._eff_scope(),
+        )
+        return resp.model_dump(mode="json")
+
     def mcp_tools(self) -> list[dict[str, Any]]:
         """Return MCP-formatted tool definitions."""
-        return [dict(spec) for spec in TOOL_SPECS]
+        return self._active_specs()
 
     def openai_tools(self) -> list[dict[str, Any]]:
         """Return OpenAI function-calling tool definitions."""
@@ -313,7 +678,7 @@ class MemoryToolPack:
                     "parameters": spec["inputSchema"],
                 },
             }
-            for spec in TOOL_SPECS
+            for spec in self._active_specs()
         ]
 
     def anthropic_tools(self) -> list[dict[str, Any]]:
@@ -324,12 +689,12 @@ class MemoryToolPack:
                 "description": spec["description"],
                 "input_schema": spec["inputSchema"],
             }
-            for spec in TOOL_SPECS
+            for spec in self._active_specs()
         ]
 
     def as_callables(self) -> list[Callable[..., dict[str, Any]]]:
         """Return bound Python callables for DSPy ReAct or LangGraph ToolNode."""
-        return [
+        callables: list[Callable[..., dict[str, Any]]] = [
             self.memory_recall,
             self.memory_remember,
             self.memory_correct,
@@ -337,6 +702,16 @@ class MemoryToolPack:
             self.memory_inspect_provenance,
             self.memory_export,
         ]
+        if self._include_extended_tools:
+            callables.extend(
+                [
+                    self.memory_compile_context,
+                    self.memory_expand_source,
+                    self.memory_record_procedure,
+                    self.memory_working_state,
+                ]
+            )
+        return callables
 
     def dispatch(self, name: str, arguments: dict[str, Any] | str | None = None) -> dict[str, Any]:
         """Dispatch a tool call by name with JSON string or dict arguments."""
@@ -349,12 +724,16 @@ class MemoryToolPack:
         parsed.pop("scope", None)
         match name:
             case "memory_recall":
+                raw_kinds = parsed.get("kinds")
+                raw_budget = parsed.get("token_budget")
                 return self.memory_recall(
                     query=str(parsed["query"]),
                     k=int(parsed.get("k", 10)),
                     profile=str(parsed.get("profile", "balanced")),
                     since=parsed.get("since"),
                     until=parsed.get("until"),
+                    kinds=list(raw_kinds) if raw_kinds is not None else None,
+                    token_budget=int(raw_budget) if raw_budget is not None else None,
                 )
             case "memory_remember":
                 return self.memory_remember(
@@ -371,8 +750,10 @@ class MemoryToolPack:
                     new_content=str(parsed["new_content"]),
                 )
             case "memory_forget":
+                raw_confirm = parsed.get("confirm")
                 return self.memory_forget(
                     frame_id=int(parsed["frame_id"]),
+                    confirm=bool(raw_confirm) if raw_confirm is not None else None,
                 )
             case "memory_inspect_provenance":
                 return self.memory_inspect_provenance(
@@ -380,5 +761,48 @@ class MemoryToolPack:
                 )
             case "memory_export":
                 return self.memory_export()
+            case "memory_compile_context" if self._include_extended_tools:
+                return self.memory_compile_context(
+                    session_key=parsed.get("session_key"),
+                    project_id=parsed.get("project_id"),
+                    l0_token_budget=int(parsed.get("l0_token_budget", 1200)),
+                    l1_token_budget=int(parsed.get("l1_token_budget", 1500)),
+                    l1_max_lines=int(parsed.get("l1_max_lines", 200)),
+                )
+            case "memory_expand_source" if self._include_extended_tools:
+                raw_fid = parsed.get("frame_id")
+                return self.memory_expand_source(
+                    frame_id=int(raw_fid) if raw_fid is not None else None,
+                    gop_id=parsed.get("gop_id"),
+                    source_ref=parsed.get("source_ref"),
+                    token_budget=int(parsed.get("token_budget", 2000)),
+                )
+            case "memory_working_state" if self._include_extended_tools:
+                return self.memory_working_state(
+                    action=_parse_working_state_action(str(parsed["action"])),
+                    session_key=str(parsed.get("session_key", "default")),
+                    project_id=parsed.get("project_id"),
+                    status=parsed.get("status"),
+                    goal=parsed.get("goal"),
+                    plan_markdown=parsed.get("plan_markdown"),
+                    constraints=parsed.get("constraints"),
+                    add_constraints=parsed.get("add_constraints") or (),
+                    todos=parsed.get("todos"),
+                    blockers=parsed.get("blockers"),
+                    handoff_notes=parsed.get("handoff_notes"),
+                    create_episodic_summary=bool(parsed.get("create_episodic_summary", True)),
+                    transcript_tail=parsed.get("transcript_tail"),
+                    token_budget=int(parsed.get("token_budget", 2400)),
+                )
+            case "memory_record_procedure" if self._include_extended_tools:
+                return self.memory_record_procedure(
+                    name=str(parsed["name"]),
+                    content=str(parsed["content"]),
+                    trigger_condition=str(parsed.get("trigger_condition", "")),
+                    steps=parsed.get("steps") or (),
+                    pitfalls=parsed.get("pitfalls") or (),
+                    environment=parsed.get("environment"),
+                    gop_id=parsed.get("gop_id"),
+                )
             case _:
                 raise KeyError(f"Unknown memory tool: {name!r}")

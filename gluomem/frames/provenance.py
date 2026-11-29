@@ -14,7 +14,7 @@ TombstoneReason = Literal["dismissed", "forgotten", "retracted"]
 def redact_event_payload(
     backend: DatabaseBackend, event_row_id: int, *, scope: MemoryScope, event_id: str, revision: int
 ) -> None:
-    """Scrub an event and queued delivery payload without changing its receipt hash."""
+    """Scrub an event, episodic outbox turns, and queued payload without changing receipt hashes."""
     backend.execute(
         f"UPDATE source_events SET payload_json = '{{}}' WHERE id = ? AND {scope_sql()}",
         (event_row_id, *scope.as_tuple()),
@@ -23,6 +23,17 @@ def redact_event_payload(
         f"UPDATE memory_jobs SET payload = '{{}}', last_error = NULL WHERE {scope_sql()} "
         "AND job_type = 'ingest_event' AND dedup_key = ?",
         (*scope.as_tuple(), f"{event_id}:{revision}"),
+    )
+    if backend.dialect == "sqlite":
+        backend.execute(
+            "DELETE FROM source_event_turns_fts WHERE rowid IN ("
+            f"SELECT id FROM source_event_turns WHERE source_event_id = ? AND {scope_sql()}"
+            ")",
+            (event_row_id, *scope.as_tuple()),
+        )
+    backend.execute(
+        f"DELETE FROM source_event_turns WHERE source_event_id = ? AND {scope_sql()}",
+        (event_row_id, *scope.as_tuple()),
     )
 
 
@@ -39,6 +50,9 @@ class ProvenanceRecord:
     message_id: str | None
     verbatim_span: str | None
     created_at: str
+    message_role: str | None = None
+    observed_at: str | None = None
+    span_verified: bool = False
 
 
 def is_suppressed_by_tombstone(
@@ -91,7 +105,8 @@ def get_frames_provenance(
     placeholders = ",".join("?" for _ in frame_ids)
     rows = backend.fetchall(
         "SELECT id, tenant_id, principal_id, namespace, frame_id, source_event_id, "
-        "source_type, source_ref, message_id, verbatim_span, created_at "
+        "source_type, source_ref, message_id, verbatim_span, created_at, "
+        "message_role, observed_at, span_verified "
         "FROM memory_provenance "
         f"WHERE {scope_sql()} AND frame_id IN ({placeholders}) "
         "ORDER BY id ASC",
@@ -113,6 +128,9 @@ def get_frames_provenance(
             message_id=str(r["message_id"]) if r["message_id"] is not None else None,
             verbatim_span=(str(r["verbatim_span"]) if r["verbatim_span"] is not None else None),
             created_at=str(r["created_at"]),
+            message_role=(str(r["message_role"]) if r["message_role"] is not None else None),
+            observed_at=(str(r["observed_at"]) if r["observed_at"] is not None else None),
+            span_verified=bool(r["span_verified"]),
         )
         for r in rows
     ]

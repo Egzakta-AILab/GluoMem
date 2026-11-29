@@ -8,7 +8,9 @@ from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from gluomem.components import ProviderUnavailableError, require_fake_allowed
 from gluomem.config.registry import ModelRegistry, UnknownModelError
+from gluomem.extras import require
 from gluomem.frames.eligibility import is_recall_eligible
+from gluomem.frames.generation import bump_scope_generation, lock_scope_generation
 from gluomem.frames.store import (
     Frame,
     FrameSource,
@@ -124,9 +126,8 @@ class GlinerInjectionClassifier:
 
     def _load(self) -> tuple[Any, Any]:
         if self._clf is None:
-            from gluomem.extras import require
-
             require("classifier", f"injection classifier '{self._model_name}'")
+            # Optional extra lazy load: gliner2 is only installed with the classifier extra.
             from gliner2.classification import (  # type: ignore[import-not-found]
                 ClassificationSchema,
                 Classifier,
@@ -218,8 +219,6 @@ def make_scanner(cfg: AppConfig) -> Scanner:
             f"provider {entry.provider!r} has no classifier implementation; "
             f"supported: {', '.join(CLASSIFIER_PROVIDERS)}",
         )
-    from gluomem.extras import require
-
     require("classifier", f"injection classifier '{entry.provider_model}'")
     classifier = GlinerInjectionClassifier(
         entry.provider_model,
@@ -274,6 +273,7 @@ def admit(
     scope_wide: bool = False,
     prepared: _PreparedIndex | None = None,
     verdict: ScanVerdict | None = None,
+    conflicts_with: int | None = None,
 ) -> AdmitResult:
     """Admit one write: scan, dedup, create frame, and link KG entities."""
     s = resolve_scope(scope, default=store.scope)
@@ -286,8 +286,6 @@ def admit(
         deduper = None
 
     def link_graph(frame: Frame) -> Frame | None:
-        from gluomem.frames.generation import lock_scope_generation
-
         with store.db.transaction():
             lock_scope_generation(store._backend, s)
             current = store.get_frame(frame.id, scope=s)
@@ -327,14 +325,13 @@ def admit(
                     trust=current.trust,
                     deduped=not semantic,
                     semantic_deduped=semantic,
+                    conflicts_with=current.conflicts_with,
                 )
         # Reject without unwinding a successful reentrant erasure's savepoint.
         return AdmitResult(admitted=False, frame=None, verdict=verdict, trust=trust)
 
     existing = store.find_frame_by_hash(None if scope_wide else gop, content, scope=s)
     if existing is not None:
-        from gluomem.frames.generation import bump_scope_generation, lock_scope_generation
-
         # Standalone admission owns this transaction too: flags, repair and graph
         # projections must not be separated by a retraction's generation lock.
         with store.db.transaction():
@@ -375,8 +372,6 @@ def admit(
                 deduper.forget(gop, matched.id, scope=s)
                 superseded_id = matched.id
             else:
-                from gluomem.frames.generation import lock_scope_generation
-
                 with store.db.transaction():
                     lock_scope_generation(store._backend, s)
                     current = store.get_frame(matched.id, scope=s)
@@ -417,6 +412,7 @@ def admit(
             expires_at=expires_at,
             pinned=pinned,
             verified_by_user=verified_by_user,
+            conflicts_with=conflicts_with,
         )
     elif frame_type == "P":
         if base_id is None:
@@ -437,6 +433,7 @@ def admit(
             expires_at=expires_at,
             pinned=pinned,
             verified_by_user=verified_by_user,
+            prepared=prepared,
         )
     elif frame_type == "B":
         if base_id is None:
@@ -474,4 +471,5 @@ def admit(
         verdict=verdict,
         trust=trust,
         superseded_id=superseded_id,
+        conflicts_with=current.conflicts_with,
     )

@@ -13,6 +13,8 @@ MemoryKind = Literal[
     "fact", "profile", "preference", "decision", "procedure", "episode", "correction", "summary"
 ]
 FrameStatus = Literal["candidate", "active", "superseded", "expired", "forgotten", "tombstoned"]
+WorkingStatus = Literal["active", "archived"]
+VerificationStatus = Literal["hypothesis", "supported", "tested", "refuted"]
 SourceType = Literal[
     "chat_turn",
     "document",
@@ -42,6 +44,9 @@ class ProvenanceModel(_Resp):
     message_id: str | None
     verbatim_span: str | None
     created_at: str
+    message_role: str | None = None
+    observed_at: str | None = None
+    span_verified: bool = False
 
 
 class MemoryFrameModel(_Resp):
@@ -67,6 +72,7 @@ class MemoryFrameModel(_Resp):
     confidence: float
     supersedes: int | None
     superseded_by: int | None
+    conflicts_with: int | None = None
     provenance: list[ProvenanceModel] = Field(default_factory=list)
 
 
@@ -92,6 +98,24 @@ class RecallResponse(_Resp):
     hits: list[RecallHitModel]
     abstained: bool
     abstention: dict[str, Any]
+    latency_ms: float
+
+
+class OutboxTurnModel(_Resp):
+    turn_row_id: int
+    source_event_id: int
+    event_id: str
+    source_ref: str
+    turn_index: int
+    message_id: str | None
+    role: str
+    content: str
+    observed_at: str | None
+    consolidated: bool
+
+
+class OutboxSearchResponse(_Resp):
+    hits: list[OutboxTurnModel]
     latency_ms: float
 
 
@@ -151,3 +175,103 @@ class JobResponse(_Resp):
     last_error: str | None
     created_at: str
     updated_at: str
+
+
+class CompiledContextResponse(_Resp):
+    l0_text: str
+    l0_tokens: int
+    l0_frame_ids: list[int] = Field(default_factory=list)
+    l1_text: str
+    l1_tokens: int
+    l1_line_count: int
+    l1_session_ids: list[str] = Field(default_factory=list)
+    l1_procedure_ids: list[int] = Field(default_factory=list)
+    working_text: str
+    working_tokens: int
+    system_prefix: str
+    prefix_sha256: str
+
+
+class ExpandedUnitModel(_Resp):
+    i_frame: MemoryFrameModel
+    p_frames: list[MemoryFrameModel] = Field(default_factory=list)
+    b_frames: list[MemoryFrameModel] = Field(default_factory=list)
+
+
+class ExpandedSourceResponse(_Resp):
+    scope: ScopeModel
+    frame_id: int | None = None
+    gop_id: str | None = None
+    source_ref: str | None = None
+    units: list[ExpandedUnitModel] = Field(default_factory=list)
+    version_lineage: list[dict[str, Any]] = Field(default_factory=list)
+    provenance: list[ProvenanceModel] = Field(default_factory=list)
+    source_turns: list[dict[str, Any]] = Field(default_factory=list)
+    redacted_count: int = 0
+    rendered_text: str
+    estimated_tokens: int
+
+
+class WorkingMemoryResponse(_Resp):
+    session_key: str
+    project_id: str | None = None
+    status: WorkingStatus
+    goal: str = ""
+    plan_markdown: str = ""
+    constraints: list[str] = Field(default_factory=list)
+    todos: list[dict[str, str]] = Field(default_factory=list)
+    blockers: list[str] = Field(default_factory=list)
+    handoff_notes: str = ""
+    compaction_count: int = 0
+    updated_at: str
+
+
+class ArchiveWorkingMemoryResponse(_Resp):
+    state: WorkingMemoryResponse
+    summary_frame: MemoryFrameModel | None = None
+    gop_id: str
+    summary_text: str
+
+
+class PostCompactResponse(_Resp):
+    session_key: str
+    reinjection_text: str
+    estimated_tokens: int
+
+
+class ExecutionReceiptModel(_Resp):
+    action: str
+    expected: str
+    actual: str
+    passed: bool
+    environment: dict[str, Any] = Field(default_factory=dict)
+    observed_at: str
+
+
+class ProcedureResponse(_Resp):
+    frame_id: int
+    scope: ScopeModel
+    name: str
+    content: str
+    trigger_condition: str
+    environment: dict[str, Any] = Field(default_factory=dict)
+    steps: list[str] = Field(default_factory=list)
+    pitfalls: list[str] = Field(default_factory=list)
+    verification_status: VerificationStatus
+    receipts: list[ExecutionReceiptModel] = Field(default_factory=list)
+    updated_at: str
+
+
+class ListProceduresResponse(_Resp):
+    scope: ScopeModel
+    procedures: list[ProcedureResponse] = Field(default_factory=list)
+
+
+class DreamAuditResponse(_Resp):
+    scope: ScopeModel
+    scanned_frames: int
+    demoted_frame_ids: list[int] = Field(default_factory=list)
+    folded_gops: list[str] = Field(default_factory=list)
+    skipped_fold_gops: list[str] = Field(default_factory=list)
+    refreshed_session_gops: list[str] = Field(default_factory=list)
+    scrubbed_session_gops: list[str] = Field(default_factory=list)

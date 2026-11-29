@@ -13,7 +13,7 @@ COPY pyproject.toml uv.lock README.md LICENSE NOTICE ./
 COPY gluomem ./gluomem
 COPY artifacts ./artifacts
 
-RUN uv sync --frozen --no-dev --extra postgres --extra service --extra llm
+RUN uv sync --frozen --no-dev --extra postgres --extra service --extra llm --extra embeddings
 
 FROM python:3.12-slim AS runtime
 

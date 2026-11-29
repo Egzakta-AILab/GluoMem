@@ -81,6 +81,7 @@ def build_metadata(dim: int = 384) -> sa.MetaData:
         sa.Column("confidence", sa.Double, nullable=False, server_default="1.0"),
         ref("superseded_by", "memory_frames.id"),
         ref("supersedes", "memory_frames.id"),
+        ref("conflicts_with", "memory_frames.id", ondelete="SET NULL"),
         text("expires_at"),
         integer("pinned"),
         integer("verified_by_user"),
@@ -269,6 +270,36 @@ def build_metadata(dim: int = 384) -> sa.MetaData:
         sa.UniqueConstraint(*_SCOPE, "event_id", "revision"),
     )
     index("idx_source_events_scope_ref", events, *_SCOPE, "source_ref")
+    event_turns = table(
+        "source_event_turns",
+        ident(),
+        *scope(),
+        ref("source_event_id", "source_events.id", nullable=False, ondelete="CASCADE"),
+        text("event_id", nullable=False),
+        integer("revision", "1"),
+        text("source_ref", nullable=False),
+        integer("turn_index", "0"),
+        text("message_id"),
+        text("role", "user", nullable=False),
+        text("content", nullable=False),
+        text("folded_content", "", nullable=False),
+        text("observed_at"),
+        integer("consolidated", "0"),
+        stamp("created_at"),
+        sa.Column(
+            "tsv",
+            TSVECTOR,
+            sa.Computed(
+                "to_tsvector('simple', coalesce(folded_content, '')) "
+                "|| to_tsvector('english', coalesce(content, ''))",
+                persisted=True,
+            ),
+        ),
+        sa.UniqueConstraint("source_event_id", "turn_index"),
+    )
+    index("idx_event_turns_scope_status", event_turns, *_SCOPE, "consolidated")
+    index("idx_event_turns_scope_ref", event_turns, *_SCOPE, "source_ref")
+    index("idx_event_turns_fts_gin", event_turns, "tsv", postgresql_using="gin")
     provenance = table(
         "memory_provenance",
         ident(),
@@ -279,6 +310,9 @@ def build_metadata(dim: int = 384) -> sa.MetaData:
         text("source_ref", nullable=False),
         text("message_id"),
         text("verbatim_span"),
+        text("message_role"),
+        text("observed_at"),
+        integer("span_verified", "0"),
         stamp("created_at"),
     )
     index("idx_provenance_frame", provenance, "frame_id")
@@ -333,6 +367,7 @@ def build_metadata(dim: int = 384) -> sa.MetaData:
         text("job_type", "ingest_event", nullable=False),
         text("dedup_key", nullable=False),
         text("payload", "{}", nullable=False),
+        text("payload_hash", "", nullable=False),
         text("status", "queued", nullable=False),
         integer("attempt_count"),
         integer("max_attempts", "3"),
@@ -348,4 +383,54 @@ def build_metadata(dim: int = 384) -> sa.MetaData:
     )
     index("idx_memory_jobs_status_lease", jobs, "status", "lease_expires_at")
     index("idx_memory_jobs_scope", jobs, *_SCOPE, "status")
+    index(
+        "idx_memory_jobs_one_leased_per_scope",
+        jobs,
+        *_SCOPE,
+        unique=True,
+        postgresql_where=sa.text("status = 'leased'"),
+    )
+    working = table(
+        "working_memory_states",
+        ident(),
+        *scope(),
+        text("session_key", "default", nullable=False),
+        text("project_id"),
+        text("status", "active", nullable=False),
+        text("goal", "", nullable=False),
+        text("plan_markdown", "", nullable=False),
+        text("constraints_json", "[]", nullable=False),
+        text("todos_json", "[]", nullable=False),
+        text("blockers_json", "[]", nullable=False),
+        text("handoff_notes", "", nullable=False),
+        integer("compaction_count", "0"),
+        stamp("created_at"),
+        stamp("updated_at"),
+        sa.UniqueConstraint(*_SCOPE, "session_key"),
+        sa.CheckConstraint("status IN ('active','archived')"),
+    )
+    index("idx_working_memory_scope_status", working, *_SCOPE, "status")
+    procedures = table(
+        "procedure_metadata",
+        sa.Column(
+            "frame_id",
+            sa.BigInteger,
+            sa.ForeignKey("memory_frames.id", ondelete="CASCADE"),
+            primary_key=True,
+            autoincrement=False,
+        ),
+        *scope(),
+        text("name", nullable=False),
+        text("trigger_condition", "", nullable=False),
+        text("environment_json", "{}", nullable=False),
+        text("steps_json", "[]", nullable=False),
+        text("pitfalls_json", "[]", nullable=False),
+        text("verification_status", "hypothesis", nullable=False),
+        text("receipts_json", "[]", nullable=False),
+        integer("procedure_revision", "1"),
+        text("definition_hash", "", nullable=False),
+        stamp("updated_at"),
+        sa.CheckConstraint("verification_status IN ('hypothesis','supported','tested','refuted')"),
+    )
+    index("idx_procedure_meta_scope_status", procedures, *_SCOPE, "verification_status")
     return metadata

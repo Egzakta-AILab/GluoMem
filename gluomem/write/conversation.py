@@ -12,6 +12,7 @@ from gluomem.kg.graph import KnowledgeGraph
 from gluomem.kg.normalizer import predicate_family
 from gluomem.llm.outputs import ExtractionError
 from gluomem.storage.scope import MemoryScope, resolve_scope
+from gluomem.timeutil import now_utc_iso, to_storage
 from gluomem.write.cognify import (
     ResolvedGraph,
     cognify_texts,
@@ -363,6 +364,26 @@ def ingest_conversation(
                     scope=s,
                 )
                 _count_frame(result, report)
+                if result.frame is not None:
+                    obs_iso = to_storage(session_iso) or session_iso
+                    with store._backend.transaction():
+                        store._backend.execute(
+                            "INSERT INTO memory_provenance "
+                            "(tenant_id, principal_id, namespace, frame_id, source_event_id, "
+                            "source_type, source_ref, message_id, verbatim_span, message_role, "
+                            "observed_at, span_verified, created_at) "
+                            "VALUES (?, ?, ?, ?, NULL, 'chat_turn', ?, ?, ?, ?, ?, 1, ?)",
+                            (
+                                *s.as_tuple(),
+                                result.frame.id,
+                                gop_raw,
+                                turn.dia_id,
+                                content,
+                                turn.speaker,
+                                obs_iso,
+                                obs_iso if cfg.write.backdate_created_at else now_utc_iso(),
+                            ),
+                        )
                 excluded = (not result.admitted) or result.trust == "quarantined"
             else:
                 verdict = scanner.scan(content, context="import")

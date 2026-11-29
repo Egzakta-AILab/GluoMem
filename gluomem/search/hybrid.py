@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 
@@ -9,6 +10,7 @@ from gluomem.config.app_config import (
     AppConfig,
     reranker_calibration_id,
 )
+from gluomem.context.working_memory import estimate_tokens
 from gluomem.embedding.base import Embedder, embed_query_text
 from gluomem.embedding.compat import bind_embedder
 from gluomem.embedding.reranker import Reranker
@@ -19,17 +21,59 @@ from gluomem.search.sanitize import sanitize
 from gluomem.search.scoring import relevance, rrf
 from gluomem.storage.backend import FtsStore, VectorStore
 from gluomem.storage.db import MindDB
-from gluomem.storage.scope import MemoryScope, resolve_scope
-from gluomem.timeutil import Clock, now_iso, parse_utc, utc_key, utc_now
+from gluomem.storage.scope import MemoryKind, MemoryScope, resolve_scope
+from gluomem.timeutil import Clock, now_iso, parse_utc, to_storage, utc_key, utc_now
+from gluomem.write.outbox import EpisodicTurnHit, search_episodic_outbox
 
 __all__ = [
     "AbstentionDecision",
     "CandidatePool",
+    "HybridOutboxSearchResult",
     "HybridSearch",
     "SearchCandidate",
     "SearchHit",
     "SearchResult",
 ]
+
+_FTS_OR_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "what",
+        "when",
+        "where",
+        "which",
+        "who",
+        "whom",
+        "whose",
+        "why",
+        "how",
+        "did",
+        "does",
+        "do",
+        "is",
+        "are",
+        "was",
+        "were",
+        "the",
+        "a",
+        "an",
+        "in",
+        "on",
+        "at",
+        "to",
+        "for",
+        "of",
+        "with",
+        "from",
+        "by",
+        "about",
+        "my",
+        "i",
+        "me",
+        "you",
+        "your",
+    }
+)
+_STRIP_PUNCT = "?!.,;:'\"()[]{}"
 
 
 @dataclass
@@ -75,6 +119,14 @@ class SearchResult:
     abstention: AbstentionDecision | None = None
 
 
+@dataclass
+class HybridOutboxSearchResult:
+    """Combined consolidated search result and unconsolidated episodic outbox hits."""
+
+    result: SearchResult
+    outbox_hits: list[EpisodicTurnHit] = field(default_factory=list)
+
+
 @dataclass(frozen=True)
 class SearchCandidate:
     """Eligible frame and raw features from the runtime retrieval lanes."""
@@ -86,6 +138,7 @@ class SearchCandidate:
     access_count: int
     bfs_distance: int
     importance_level: str
+    kg_rank: int | None = None
 
 
 @dataclass
@@ -147,7 +200,10 @@ class HybridSearch:
         since: str | None = None,
         until: str | None = None,
         scope: MemoryScope | None = None,
+        now: datetime | str | None = None,
         now_iso: str | None = None,
+        kinds: Sequence[MemoryKind] | None = None,
+        token_budget: int | None = None,
     ) -> SearchResult:
         """Run a hybrid BM25 + vector search and return a :class:`SearchResult`."""
         cfg = self._cfg
@@ -155,18 +211,27 @@ class HybridSearch:
         prof_name = profile or cfg.search.default_profile
         weights = cfg.scoring.profiles[prof_name].weights
 
-        now = parse_utc(now_iso) if now_iso is not None else self._clock()
+        eff_now = (
+            parse_utc(now)
+            if now is not None
+            else (parse_utc(now_iso) if now_iso is not None else self._clock())
+        )
         pool = self.candidates(
             query,
             scope=s,
-            now=now,
+            now=eff_now,
             limit=limit,
             since=since,
             until=until,
+            profile=prof_name,
+            kinds=kinds,
         )
         hits: list[SearchHit] = []
         for row in pool.rows:
-            rrf_score = rrf(row.fts_rank, row.vec_rank, cfg.search.rrf_k)
+            if row.fts_rank is None and row.vec_rank is None and row.kg_rank is not None:
+                rrf_score = 1.0 / (cfg.search.rrf_k + row.kg_rank)
+            else:
+                rrf_score = rrf(row.fts_rank, row.vec_rank, cfg.search.rrf_k)
             rel = relevance(
                 days_since_created=row.days_since_created,
                 access_count=row.access_count,
@@ -190,10 +255,27 @@ class HybridSearch:
 
         decision = self._abstention(hits, prof_name)
         abstained = decision.abstained
+        max_hits = max(0, limit)
         if abstained:
             hits = []
+        elif token_budget is not None:
+            if token_budget <= 0 or max_hits == 0:
+                hits = []
+            else:
+                packed: list[SearchHit] = []
+                used_tokens = 0
+                for hit in hits:
+                    if len(packed) >= max_hits:
+                        break
+                    hit_tokens = estimate_tokens(hit.frame.indexable_text)
+                    if used_tokens + hit_tokens <= token_budget:
+                        packed.append(hit)
+                        used_tokens += hit_tokens
+                for i, h in enumerate(packed):
+                    h.rank = i
+                hits = packed
         else:
-            hits = hits[: max(0, limit)]
+            hits = hits[:max_hits]
 
         return SearchResult(
             hits=hits,
@@ -203,6 +285,47 @@ class HybridSearch:
             kg_lane_errors=pool.kg_lane_errors,
             abstention=decision,
         )
+
+    def search_with_outbox(
+        self,
+        query: str,
+        *,
+        profile: str | None = None,
+        limit: int = 10,
+        outbox_limit: int = 10,
+        unconsolidated_only: bool = True,
+        source_ref: str | None = None,
+        since: str | None = None,
+        until: str | None = None,
+        scope: MemoryScope | None = None,
+        now: datetime | str | None = None,
+        now_iso: str | None = None,
+        kinds: Sequence[MemoryKind] | None = None,
+        token_budget: int | None = None,
+    ) -> HybridOutboxSearchResult:
+        """Run consolidated hybrid recall alongside zero-LLM episodic outbox search."""
+        s = resolve_scope(scope, default=self._scope)
+        result = self.search(
+            query,
+            profile=profile,
+            limit=limit,
+            since=since,
+            until=until,
+            scope=s,
+            now=now,
+            now_iso=now_iso,
+            kinds=kinds,
+            token_budget=token_budget,
+        )
+        outbox_hits = search_episodic_outbox(
+            self._db.backend,
+            query,
+            scope=s,
+            limit=outbox_limit,
+            unconsolidated_only=unconsolidated_only,
+            source_ref=source_ref,
+        )
+        return HybridOutboxSearchResult(result=result, outbox_hits=outbox_hits)
 
     def candidates(
         self,
@@ -214,33 +337,62 @@ class HybridSearch:
         limit: int = 10,
         since: str | None = None,
         until: str | None = None,
+        profile: str | None = None,
+        kinds: Sequence[MemoryKind] | None = None,
     ) -> CandidatePool:
         """Retrieve raw features using runtime scope, eligibility and logical time."""
         cfg = self._cfg
+        prof_name = profile or cfg.search.default_profile
+        weights = cfg.scoring.profiles[prof_name].weights
+        allowed_kinds = frozenset(kinds) if kinds else None
         mult = (
             cfg.search.lane_fetch_time_mult
             if since is not None or until is not None
             else cfg.search.lane_fetch_mult
         )
         fetch = lane_fetch if lane_fetch is not None else max(1, limit) * int(mult)
+        if allowed_kinds is not None and lane_fetch is None:
+            fetch = max(fetch, max(1, limit) * max(4, int(cfg.search.lane_fetch_time_mult)))
         now_str = now_iso(now)
-        fts_ids = self._fts_lane(query, fetch, scope=scope, now_iso=now_str)
-        vec_ids = self._vec_lane(query, fetch, scope=scope, now_iso=now_str)
+        fts_ids = self._fts_lane(query, fetch, scope=scope, now_iso=now_str, kinds=kinds)
+        vec_ids = self._vec_lane(query, fetch, scope=scope, now_iso=now_str, kinds=kinds)
         fts_ranks = {fid: rank for rank, fid in enumerate(fts_ids)}
         vec_ranks = {fid: rank for rank, fid in enumerate(vec_ids)}
         ids = list(dict.fromkeys([*fts_ids, *vec_ids]))
+        seen_ids = set(ids)
         errors = 0
         ctx: dict[int, int] = {}
         if self._kg is not None:
             try:
-                ctx = self._kg.contextual(query, cfg.kg, depth=cfg.scoring.bfs_depth, scope=scope)
+                ctx = self._kg.contextual(
+                    query,
+                    cfg.kg,
+                    depth=cfg.scoring.bfs_depth,
+                    scope=scope,
+                    now_iso=to_storage(now),
+                )
             except Exception:
                 errors += 1
-        frames = self._store.get_frames(ids, scope=scope)
-        rows = []
+
+        kg_bridge_ids: list[int] = []
+        if cfg.search.kg_bridge_expansion and weights.contextual > 0 and ctx:
+            kg_missing = sorted(
+                (
+                    (hop, fid)
+                    for fid, hop in ctx.items()
+                    if fid not in seen_ids and 0 <= hop <= cfg.scoring.bfs_depth
+                ),
+                key=lambda pair: (pair[0], -pair[1]),
+            )
+            kg_bridge_ids = [fid for _hop, fid in kg_missing[:fetch]]
+
+        frames = self._store.get_frames([*ids, *kg_bridge_ids], scope=scope)
+        rows: list[SearchCandidate] = []
         for fid in ids:
             frame = frames.get(fid)
             if frame is None or not is_recall_eligible(frame, now=now):
+                continue
+            if allowed_kinds is not None and frame.kind not in allowed_kinds:
                 continue
             if not _event_time_in_range(frame.event_time, since, until):
                 continue
@@ -253,6 +405,29 @@ class HybridSearch:
                     frame.access_count,
                     ctx.get(fid, cfg.scoring.bfs_depth + 1),
                     frame.importance,
+                )
+            )
+
+        bridge_rank = 0
+        for fid in kg_bridge_ids:
+            frame = frames.get(fid)
+            if frame is None or not is_recall_eligible(frame, now=now):
+                continue
+            if allowed_kinds is not None and frame.kind not in allowed_kinds:
+                continue
+            if not _event_time_in_range(frame.event_time, since, until):
+                continue
+            bridge_rank += 1
+            rows.append(
+                SearchCandidate(
+                    frame,
+                    None,
+                    None,
+                    _days_since_created(frame.created_at, now),
+                    frame.access_count,
+                    ctx[fid],
+                    frame.importance,
+                    kg_rank=bridge_rank,
                 )
             )
         return CandidatePool(rows, fetch, errors)
@@ -294,13 +469,45 @@ class HybridSearch:
         *,
         scope: MemoryScope,
         now_iso: str | None = None,
+        kinds: Sequence[MemoryKind] | None = None,
     ) -> list[int]:
-        """BM25 lane: sanitize query and run FTS MATCH (with LIKE fallback)."""
+        """BM25 lane: sanitize query and run FTS MATCH (with OR and LIKE fallbacks)."""
         s = resolve_scope(scope, default=self._scope)
+        fetch = int(lane_fetch)
+        if fetch <= 0:
+            return []
         sanitized = sanitize(query)
         if not sanitized:
-            return self._fts.search_like(query, int(lane_fetch), scope=s, now_iso=now_iso)
-        return self._fts.search(sanitized, int(lane_fetch), scope=s, now_iso=now_iso)
+            return self._fts.search_like(query, fetch, scope=s, now_iso=now_iso, kinds=kinds)
+        strict_ids = self._fts.search(
+            sanitized, fetch, scope=s, now_iso=now_iso, match_any=False, kinds=kinds
+        )
+        if self._cfg.search.fts_or_fallback and not strict_ids:
+            raw_tokens = sanitized.split()
+            if len(raw_tokens) >= 2:
+                meaningful = [
+                    tok
+                    for tok in raw_tokens
+                    if tok.strip('"').strip(_STRIP_PUNCT).lower() not in _FTS_OR_STOPWORDS
+                ]
+                if not meaningful:
+                    meaningful = raw_tokens
+                relaxed_ids = self._fts.search(
+                    " ".join(meaningful),
+                    fetch,
+                    scope=s,
+                    now_iso=now_iso,
+                    match_any=True,
+                    kinds=kinds,
+                )
+                seen = set(strict_ids)
+                for fid in relaxed_ids:
+                    if fid not in seen:
+                        seen.add(fid)
+                        strict_ids.append(fid)
+                        if len(strict_ids) >= fetch:
+                            break
+        return strict_ids[:fetch]
 
     def _vec_lane(
         self,
@@ -309,25 +516,41 @@ class HybridSearch:
         *,
         scope: MemoryScope,
         now_iso: str | None = None,
+        kinds: Sequence[MemoryKind] | None = None,
     ) -> list[int]:
-        """Vector lane: chunk-level KNN primary, whole-frame KNN fallback."""
+        """Vector lane: chunk-level KNN primary, supplemented by whole-frame KNN."""
         s = resolve_scope(scope, default=self._scope)
+        fetch = int(lane_fetch)
+        if fetch <= 0:
+            return []
         qvec = embed_query_text(self._embedder, query)
-        chunk_hits = self._chunks_vec.search(qvec, int(lane_fetch), scope=s, now_iso=now_iso)
+        chunk_hits = self._chunks_vec.search(qvec, fetch, scope=s, now_iso=now_iso, kinds=kinds)
+        ids: list[int] = []
+        seen: set[int] = set()
         if chunk_hits:
             chunk_ids = [int(cid) for cid, _dist in chunk_hits]
             chunk_to_frame = self._store.resolve_chunk_frames(chunk_ids, scope=s)
-            ids: list[int] = []
-            seen: set[int] = set()
             for cid in chunk_ids:
                 fid = chunk_to_frame.get(cid)
                 if fid is not None and fid not in seen:
                     seen.add(fid)
                     ids.append(fid)
-            if ids:
-                return self._eligible(ids, scope=s, now_iso=now_iso)
-        frame_hits = self._frames_vec.search(qvec, int(lane_fetch), scope=s, now_iso=now_iso)
-        return self._eligible([int(fid) for fid, _dist in frame_hits], scope=s, now_iso=now_iso)
+            ids = self._eligible(ids, scope=s, now_iso=now_iso)
+            seen = set(ids)
+            if len(ids) >= min(fetch, 5):
+                return ids[:fetch]
+
+        frame_hits = self._frames_vec.search(qvec, fetch, scope=s, now_iso=now_iso, kinds=kinds)
+        frame_ids = self._eligible(
+            [int(fid) for fid, _dist in frame_hits], scope=s, now_iso=now_iso
+        )
+        for fid in frame_ids:
+            if fid not in seen:
+                seen.add(fid)
+                ids.append(fid)
+                if len(ids) >= fetch:
+                    break
+        return ids[:fetch]
 
     def _eligible(
         self,

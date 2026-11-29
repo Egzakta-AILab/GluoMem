@@ -180,7 +180,9 @@ def render_migration_sql(
             sql=True,
         )
     if direction == "downgrade":
-        target = revision or "0001:base"
+        heads = get_heads()
+        default_target = f"{heads[0]}:base" if len(heads) == 1 else "head:base"
+        target = revision or default_target
         return run_downgrade(
             "postgresql+psycopg://localhost/gluomem",
             target,

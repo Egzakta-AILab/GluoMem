@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from gluomem.config.app_config import AppConfig
 from gluomem.frames.content_hash import content_hash, suppression_key
 from gluomem.frames.expiry import (
     SweepResult as SweepResult,
@@ -25,6 +27,7 @@ from gluomem.frames.provenance import (
 )
 from gluomem.frames.review import list_review_queue
 from gluomem.frames.source_fences import lock_source
+from gluomem.llm.fake import NullExtractors
 from gluomem.storage.scope import (
     MEMORY_KINDS,
     MemoryKind,
@@ -34,10 +37,16 @@ from gluomem.storage.scope import (
     scope_sql,
 )
 from gluomem.timeutil import now_utc_iso, utc_key
+from gluomem.write.cognify import (
+    delete_pending_cognify_for_frames,
+    link_and_retire_resolved,
+    resolve_cognify_result,
+)
 
 if TYPE_CHECKING:
     from gluomem.frames.store import Frame, FrameStore, LineageEntry
     from gluomem.kg.graph import KnowledgeGraph
+    from gluomem.llm.outputs import CognifyResult, Extractors
     from gluomem.storage.backend import DatabaseBackend
 
 
@@ -165,15 +174,27 @@ def _retire_orphaned_kg_for_frame(
     return orphan_eids, sorted(set(retired_rids))
 
 
-def _redact_payloads(store: FrameStore, frames: list[Frame], *, scope: MemoryScope) -> None:
+def _redact_payloads(
+    store: FrameStore,
+    frames: list[Frame],
+    *,
+    scope: MemoryScope,
+    exclude_event_row_id: int | None = None,
+) -> None:
     """Redact affected envelopes while retaining their idempotency hashes."""
-    import json
-
     if not frames:
         return
     backend = store._backend
     ids = [f.id for f in frames]
     ph = ",".join("?" for _ in ids)
+    excluded_dedup_key: str | None = None
+    if exclude_event_row_id is not None:
+        excl_row = backend.fetchone(
+            f"SELECT event_id, revision FROM source_events WHERE {scope_sql()} AND id = ?",
+            (*scope.as_tuple(), exclude_event_row_id),
+        )
+        if excl_row is not None:
+            excluded_dedup_key = f"{excl_row['event_id']}:{excl_row['revision']}"
     # Summaries have no claim-level provenance: discard the affected sessions'
     # entire derived summary, not substring matches that miss paraphrases.
     gops = sorted({f.gop_id for f in frames})
@@ -182,17 +203,33 @@ def _redact_payloads(store: FrameStore, frames: list[Frame], *, scope: MemorySco
         f"UPDATE sessions SET summary = NULL WHERE {scope_sql()} AND gop_id IN ({gph})",
         (*scope.as_tuple(), *gops),
     )
-    events = backend.fetchall(
+    event_sql = (
         f"SELECT DISTINCT se.id, se.event_id, se.revision FROM source_events se "
         f"JOIN memory_provenance p ON p.source_event_id = se.id WHERE {scope_sql('se')} "
-        f"AND p.frame_id IN ({ph})",
-        (*scope.as_tuple(), *ids),
+        f"AND p.frame_id IN ({ph})"
     )
+    event_params: list[Any] = [*scope.as_tuple(), *ids]
+    if exclude_event_row_id is not None:
+        event_sql += " AND se.id != ?"
+        event_params.append(exclude_event_row_id)
+    events = backend.fetchall(event_sql, event_params)
     if events:
         event_ids = [int(r["id"]) for r in events]
         eph = ",".join("?" for _ in event_ids)
         backend.execute(
             f"UPDATE source_events SET payload_json = '{{}}' WHERE {scope_sql()} AND id IN ({eph})",
+            (*scope.as_tuple(), *event_ids),
+        )
+        if backend.dialect == "sqlite":
+            backend.execute(
+                "DELETE FROM source_event_turns_fts WHERE rowid IN ("
+                f"SELECT id FROM source_event_turns WHERE {scope_sql()} "
+                f"AND source_event_id IN ({eph})"
+                ")",
+                (*scope.as_tuple(), *event_ids),
+            )
+        backend.execute(
+            f"DELETE FROM source_event_turns WHERE {scope_sql()} AND source_event_id IN ({eph})",
             (*scope.as_tuple(), *event_ids),
         )
     dedup_keys = {f"{r['event_id']}:{r['revision']}" for r in events}
@@ -208,6 +245,8 @@ def _redact_payloads(store: FrameStore, frames: list[Frame], *, scope: MemorySco
     for row in backend.fetchall(
         f"SELECT id, dedup_key, payload FROM memory_jobs WHERE {scope_sql()}", scope.as_tuple()
     ):
+        if excluded_dedup_key is not None and str(row["dedup_key"]) == excluded_dedup_key:
+            continue
         payload = json.loads(str(row["payload"]))
         if (
             str(row["dedup_key"]) in dedup_keys
@@ -238,11 +277,17 @@ def _scrub_frames(
     reason: TombstoneReason | None = None,
     source_ref: str | None = None,
     source_event_id: str | None = None,
+    exclude_event_row_id: int | None = None,
 ) -> tuple[list[int], list[int]]:
     if not frames:
         return [], []
     now_s = now_utc_iso()
-    _redact_payloads(store, frames, scope=scope)
+    _redact_payloads(
+        store,
+        frames,
+        scope=scope,
+        exclude_event_row_id=exclude_event_row_id,
+    )
     for frame in frames:
         store._backend.execute(
             "INSERT INTO memory_frame_keys(frame_id, suppression_key) VALUES (?, ?) "
@@ -256,6 +301,54 @@ def _scrub_frames(
             )
     ids = [f.id for f in frames]
     ph = ",".join("?" for _ in ids)
+    if reason in ("forgotten", "retracted"):
+        seen_hashes: set[str] = {
+            f.content_hash or content_hash(f.indexable_text)
+            for f in frames
+            if f.status not in ("forgotten", "tombstoned")
+        }
+        lineage_rows = store._backend.fetchall(
+            "SELECT DISTINCT source_frame_id, source_content_hash "
+            "FROM memory_frame_lineage "
+            f"WHERE derived_frame_id IN ({ph}) AND source_content_hash IS NOT NULL",
+            ids,
+        )
+        for lrow in lineage_rows:
+            src_hash = str(lrow["source_content_hash"])
+            if not src_hash or src_hash in seen_hashes:
+                continue
+            seen_hashes.add(src_hash)
+            src_frame_id = int(lrow["source_frame_id"])
+            tombstone_id = store._backend.insert_returning_id(
+                "INSERT INTO memory_tombstones "
+                "(tenant_id, principal_id, namespace, content_hash, reason, "
+                "source_event_id, source_ref, frame_id, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    *scope.as_tuple(),
+                    src_hash,
+                    reason,
+                    source_event_id,
+                    source_ref,
+                    src_frame_id,
+                    now_s,
+                ),
+            )
+            src_key = store._backend.scalar(
+                "SELECT suppression_key FROM memory_frame_keys WHERE frame_id = ?",
+                (src_frame_id,),
+            )
+            if src_key:
+                store._backend.execute(
+                    "INSERT INTO memory_tombstone_keys(tombstone_id, suppression_key) "
+                    "VALUES (?, ?)",
+                    (tombstone_id, str(src_key)),
+                )
+    delete_pending_cognify_for_frames(store._backend, ids)
+    store._backend.execute(
+        f"DELETE FROM procedure_metadata WHERE {scope_sql()} AND frame_id IN ({ph})",
+        (*scope.as_tuple(), *ids),
+    )
     store._backend.execute(
         f"UPDATE memory_frames SET content = '[forgotten]', folded_content = '', status "
         f"= ?, pinned = 0, "
@@ -263,6 +356,50 @@ def _scrub_frames(
         (status, now_s, *scope.as_tuple(), *ids),
     )
     return _retire_orphaned_kg_for_frame(store._backend, ids, scope=scope, now_s=now_s)
+
+
+def supersede_frame_and_dependents(
+    store: FrameStore,
+    target_frame: Frame,
+    new_frame_id: int,
+    *,
+    scope: MemoryScope,
+    kg: KnowledgeGraph | None = None,
+    exclude_event_row_id: int | None = None,
+    operation: str = "supersede",
+) -> list[int]:
+    """Supersede ``target_frame`` and all active/candidate dependent ``P``/``B`` refinements."""
+    del kg  # _scrub_frames retires orphaned KG edges and entities directly via store._backend.
+    eff_scope = resolve_scope(scope, default=store.scope)
+    dependents: list[Frame] = []
+    queue: list[int] = [target_frame.id]
+    seen: set[int] = {target_frame.id, new_frame_id}
+    while queue:
+        cur_id = queue.pop(0)
+        for child in store.frames_based_on(cur_id, scope=eff_scope):
+            if child.id in seen:
+                continue
+            seen.add(child.id)
+            if child.status in ("active", "candidate"):
+                dependents.append(child)
+                queue.append(child.id)
+
+    store._record_lineage(new_frame_id, target_frame, target_frame.content_hash, operation)
+    for dep in dependents:
+        store._record_lineage(new_frame_id, dep, dep.content_hash, "supersede_dependent")
+
+    to_supersede = [target_frame, *dependents]
+    _scrub_frames(
+        store,
+        to_supersede,
+        scope=eff_scope,
+        status="superseded",
+        exclude_event_row_id=exclude_event_row_id,
+    )
+    for old_frame in to_supersede:
+        store._update(old_frame.id, eff_scope, superseded_by=new_frame_id)
+    store._update(new_frame_id, eff_scope, supersedes=target_frame.id)
+    return [f.id for f in to_supersede]
 
 
 def _forget_chain(store: FrameStore, frame_id: int, scope: MemoryScope) -> list[Frame]:
@@ -289,6 +426,8 @@ def correct_memory(
     new_content: str,
     *,
     kg: KnowledgeGraph | None = None,
+    cfg: AppConfig | None = None,
+    extractors: Extractors | None = None,
     scope: MemoryScope | None = None,
     created_at: str | None = None,
     event_time: str | None = None,
@@ -301,13 +440,21 @@ def correct_memory(
     text = new_content.strip()
     if not text or content_hash(text) == (old.content_hash or content_hash(old.indexable_text)):
         raise ValueError("Correction must change the normalized content")
+    eff_cfg = cfg if cfg is not None else AppConfig()
     prepared = store._prepare_index(text)
+    cognify_res: CognifyResult | None = None
+    if (
+        kg is not None
+        and extractors is not None
+        and not isinstance(extractors, NullExtractors)
+        and eff_cfg.write.cognify.enabled
+    ):
+        cognify_res = extractors.cognify(text)
     with store._backend.transaction():
         lock_scope_generation(store._backend, scope)
         old = store.get_frame(frame_id, scope=scope)
         if old.status not in ("active", "candidate"):
             raise ValueError("Only active or candidate memories can be corrected")
-        affected = _forget_chain(store, old.id, scope)
         replacement = store.create_i_frame(
             old.gop_id,
             text,
@@ -325,15 +472,27 @@ def correct_memory(
             deduplicate=False,
             prepared=prepared,
         )
-        store._record_lineage(replacement.id, old, old.content_hash, "correct")
-        _scrub_frames(
+        supersede_frame_and_dependents(
             store,
-            affected,
+            old,
+            replacement.id,
             scope=scope,
-            status="superseded",
+            kg=kg,
+            operation="correct",
         )
-        store._update(old.id, scope, superseded_by=replacement.id)
-        store._update(replacement.id, scope, supersedes=old.id)
+        if (
+            kg is not None
+            and cognify_res is not None
+            and (cognify_res.entities or cognify_res.relations)
+        ):
+            resolved = resolve_cognify_result(
+                cognify_res,
+                kg=kg,
+                cfg=eff_cfg,
+                valid_from=replacement.event_time,
+                scope=scope,
+            )
+            link_and_retire_resolved(resolved, replacement.id, kg=kg, cfg=eff_cfg, scope=scope)
         gen = bump_scope_generation(store._backend, scope)
     return CorrectionResult(
         store.get_frame(old.id, scope=scope), store.get_frame(replacement.id, scope=scope), gen
@@ -389,6 +548,17 @@ def forget_scope(
             f"UPDATE source_events SET payload_json = '{{}}' WHERE {scope_sql()}",
             eff_scope.as_tuple(),
         )
+        if backend.dialect == "sqlite":
+            backend.execute(
+                "DELETE FROM source_event_turns_fts WHERE rowid IN ("
+                f"SELECT id FROM source_event_turns WHERE {scope_sql()}"
+                ")",
+                eff_scope.as_tuple(),
+            )
+        backend.execute(
+            f"DELETE FROM source_event_turns WHERE {scope_sql()}",
+            eff_scope.as_tuple(),
+        )
         backend.execute(
             f"UPDATE sessions SET summary = NULL WHERE {scope_sql()}",
             eff_scope.as_tuple(),
@@ -399,6 +569,14 @@ def forget_scope(
         )
         backend.execute(
             f"UPDATE memory_provenance SET verbatim_span = NULL WHERE {scope_sql()}",
+            eff_scope.as_tuple(),
+        )
+        backend.execute(
+            f"DELETE FROM working_memory_states WHERE {scope_sql()}",
+            eff_scope.as_tuple(),
+        )
+        backend.execute(
+            f"DELETE FROM procedure_metadata WHERE {scope_sql()}",
             eff_scope.as_tuple(),
         )
         extra_rids = [
@@ -429,8 +607,7 @@ def retract_source(
     store: FrameStore, source_ref: str, *, scope: MemoryScope | None = None
 ) -> RetractSourceResult:
     """Retract one source and scrub its exclusively supported frames in one transaction."""
-    import json
-
+    # Circular dependency: write.events imports frames.lifecycle during commit_source_event.
     from gluomem.write.events import _gop_for_source_ref
 
     scope = resolve_scope(scope, default=store.scope)
@@ -468,6 +645,17 @@ def retract_source(
         backend.execute(
             f"UPDATE source_events SET payload_json = '{{}}' WHERE {scope_sql()} AND "
             f"source_ref = ?",
+            (*scope.as_tuple(), source_ref),
+        )
+        if backend.dialect == "sqlite":
+            backend.execute(
+                "DELETE FROM source_event_turns_fts WHERE rowid IN ("
+                f"SELECT id FROM source_event_turns WHERE {scope_sql()} AND source_ref = ?"
+                ")",
+                (*scope.as_tuple(), source_ref),
+            )
+        backend.execute(
+            f"DELETE FROM source_event_turns WHERE {scope_sql()} AND source_ref = ?",
             (*scope.as_tuple(), source_ref),
         )
         events = backend.fetchall(

@@ -2,20 +2,30 @@
 
 from __future__ import annotations
 
+import importlib
+import io
+import sys
+
 import pytest
 
 from gluomem.cli import main
-from gluomem.migrations import get_heads, get_revisions, normalize_sqlalchemy_url
+from gluomem.migrations import (
+    get_heads,
+    get_revisions,
+    make_alembic_config,
+    normalize_sqlalchemy_url,
+    render_migration_sql,
+)
 
 
 @pytest.mark.parametrize("command", ["heads", "upgrade", "downgrade"])
 def test_migration_cli(command: str, capsys: pytest.CaptureFixture[str]) -> None:
-    assert get_heads() == ["7e2b094eb309"]
+    assert get_heads() == ["0004_p2"]
     assert get_revisions()[0]["down_revision"] is None
     args = ["migrate", command]
     if command != "heads":
         args += [
-            "head" if command == "upgrade" else "0001:base",
+            "head" if command == "upgrade" else "0004_p2:base",
             "--sql",
             "--schema",
             "tenant_schema",
@@ -25,7 +35,7 @@ def test_migration_cli(command: str, capsys: pytest.CaptureFixture[str]) -> None
     assert main(args) == 0
     output = capsys.readouterr().out
     if command == "heads":
-        assert output.strip() == "7e2b094eb309"
+        assert output.strip() == "0004_p2"
     else:
         assert output.index("CREATE SCHEMA IF NOT EXISTS tenant_schema") < output.index(
             "tenant_schema.alembic_version"
@@ -36,9 +46,65 @@ def test_migration_cli(command: str, capsys: pytest.CaptureFixture[str]) -> None
             assert "VECTOR(512)" in output
             assert "idx_frames_vec_hnsw" in output
             assert "CREATE TABLE source_retractions" in output
+            assert "ADD COLUMN payload_hash" in output
+            assert "idx_memory_jobs_one_leased_per_scope" in output
+            assert "ADD COLUMN conflicts_with" in output
+            assert "ADD COLUMN message_role" in output
+            assert "ADD COLUMN observed_at" in output
+            assert "ADD COLUMN span_verified" in output
+            assert "CREATE TABLE source_event_turns" in output
+            assert "idx_event_turns_fts_gin" in output
+            assert "CREATE TABLE working_memory_states" in output
+            assert "idx_working_memory_scope_status" in output
+            assert "CREATE TABLE procedure_metadata" in output
+            assert "procedure_revision" in output
+            assert "definition_hash" in output
+            assert "idx_procedure_meta_scope_status" in output
         else:
+            assert (
+                "LOCK TABLE working_memory_states, procedure_metadata IN ACCESS EXCLUSIVE MODE"
+                in output
+            )
+            assert (
+                "Cannot downgrade while working memory states or procedure metadata exist" in output
+            )
+            assert "DROP TABLE procedure_metadata;" in output
+            assert "DROP TABLE working_memory_states;" in output
+            assert "LOCK TABLE source_event_turns IN ACCESS EXCLUSIVE MODE" in output
+            assert "Cannot downgrade while episodic outbox turns exist" in output
+            assert "DROP TABLE source_event_turns;" in output
             assert "DROP TABLE memory_frames;" in output
             assert "DROP TABLE sessions;" in output
+
+
+def test_v3_offline_downgrade_to_v2_is_fail_closed() -> None:
+    sql = render_migration_sql(
+        direction="downgrade",
+        revision="0003_p0p1:7e2b094eb309",
+        schema="tenant_schema",
+    )
+    assert "LOCK TABLE source_event_turns IN ACCESS EXCLUSIVE MODE" in sql
+    assert "Cannot downgrade while episodic outbox turns exist" in sql
+    assert "DROP INDEX idx_event_turns_fts_gin;" in sql
+    assert "DROP TABLE source_event_turns;" in sql
+    assert "DROP INDEX idx_memory_jobs_one_leased_per_scope;" in sql
+    assert "DROP COLUMN payload_hash;" in sql
+    assert "DROP COLUMN conflicts_with;" in sql
+    assert "DROP COLUMN span_verified;" in sql
+
+
+def test_v4_offline_downgrade_to_v3_is_fail_closed() -> None:
+    sql = render_migration_sql(
+        direction="downgrade",
+        revision="0004_p2:0003_p0p1",
+        schema="tenant_schema",
+    )
+    assert "LOCK TABLE working_memory_states, procedure_metadata IN ACCESS EXCLUSIVE MODE" in sql
+    assert "Cannot downgrade while working memory states or procedure metadata exist" in sql
+    assert "DROP INDEX idx_procedure_meta_scope_status;" in sql
+    assert "DROP TABLE procedure_metadata;" in sql
+    assert "DROP INDEX idx_working_memory_scope_status;" in sql
+    assert "DROP TABLE working_memory_states;" in sql
 
 
 @pytest.mark.parametrize("prefix", ["postgres", "postgresql"])
@@ -51,12 +117,6 @@ def test_normalize_sqlalchemy_url(prefix: str) -> None:
 
 
 def test_migration_config_uses_current_output_stream(monkeypatch: pytest.MonkeyPatch) -> None:
-    import importlib
-    import io
-    import sys
-
-    from gluomem.migrations import make_alembic_config
-
     importlib.import_module("alembic.config")
     stream = io.StringIO()
     monkeypatch.setattr(sys, "stdout", stream)

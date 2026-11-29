@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal, get_args
 
@@ -84,6 +85,16 @@ def eligible_sql(alias: str = "") -> str:
         f"AND ({p}pinned = 1 OR {p}expires_at IS NULL "
         f"OR REPLACE({p}expires_at, ' ', 'T') > ?)"
     )
+
+
+def kinds_sql(kinds: Sequence[str] | None, alias: str = "") -> tuple[str, tuple[str, ...]]:
+    """Optional ``AND <alias>.kind IN (?, ...)`` predicate and bound parameters."""
+    if not kinds:
+        return "", ()
+    unique = tuple(dict.fromkeys(str(k) for k in kinds))
+    p = f"{alias}." if alias else ""
+    ph = ",".join("?" for _ in unique)
+    return f" AND {p}kind IN ({ph})", unique
 
 
 def resolve_scope(

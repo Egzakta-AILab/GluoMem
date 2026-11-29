@@ -21,7 +21,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from gluomem.storage.scope import MemoryKind
 
@@ -139,27 +139,39 @@ class StoredCandidate(BaseModel):
     event_time: str | None = None
 
 
-ConsolidationAction = Literal["ADD", "SUPERSEDE", "NOOP", "CANDIDATE"]
+ConsolidationAction = Literal["ADD", "SUPERSEDE", "REFINE", "NOOP", "CANDIDATE"]
+_DEFAULT_CONSOLIDATION_ACTION: ConsolidationAction = "ADD"
 
 
 class ConsolidationDecision(BaseModel):
     """How a newly extracted claim relates to existing stored memory candidates."""
 
     action: ConsolidationAction = Field(
-        default="ADD",
+        default=_DEFAULT_CONSOLIDATION_ACTION,
         description=(
             "ADD if new information, NOOP if already captured by target_frame_id, "
-            "SUPERSEDE if it updates/replaces target_frame_id, or CANDIDATE if ambiguous."
+            "REFINE if it adds compatible elaboration/delta to target_frame_id without "
+            "invalidating it, SUPERSEDE if it updates/replaces target_frame_id, or "
+            "CANDIDATE if ambiguous."
         ),
     )
     target_frame_id: int | None = Field(
         default=None,
-        description="Frame id being matched (NOOP) or replaced (SUPERSEDE/CANDIDATE), else null.",
+        description=(
+            "Frame id being matched (NOOP), elaborated (REFINE), or replaced "
+            "(SUPERSEDE/CANDIDATE), else null."
+        ),
     )
     rationale: str = Field(
         default="",
         description="Brief explanation of why this consolidation action was chosen.",
     )
+
+    @model_validator(mode="after")
+    def _require_target_for_targeted_actions(self) -> ConsolidationDecision:
+        if self.action in ("SUPERSEDE", "REFINE") and self.target_frame_id is None:
+            raise ValueError(f"{self.action} requires a non-null target_frame_id")
+        return self
 
 
 class ExtractionError(RuntimeError):

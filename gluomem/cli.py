@@ -11,6 +11,7 @@ Exposes operational commands for the memory engine:
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from typing import TYPE_CHECKING
 
@@ -138,11 +139,30 @@ def _cmd_migrate(args: argparse.Namespace) -> int:
             "gluomem migrate: pick upgrade, downgrade, revision, heads or current", file=sys.stderr
         )
         return 1
-    cfg = _config_from(args)
-    schema = args.schema or cfg.storage.postgres_schema
-    vector_dim = args.vector_dim if args.vector_dim is not None else cfg.storage.vector_dim
+    overrides = dict(args.override or [])
+    if "dspy.model" not in overrides and not os.environ.get("GLUOMEM_DSPY__MODEL"):
+        from gluomem.config.app_config import StorageConfig
+
+        storage_cfg = StorageConfig()
+        schema = (
+            args.schema
+            or os.environ.get("GLUOMEM_STORAGE__POSTGRES_SCHEMA")
+            or (storage_cfg.postgres_schema)
+        )
+        env_dim = os.environ.get("GLUOMEM_STORAGE__VECTOR_DIM")
+        vector_dim = (
+            args.vector_dim
+            if args.vector_dim is not None
+            else (int(env_dim) if env_dim is not None else storage_cfg.vector_dim)
+        )
+        raw_dsn = args.dsn or os.environ.get("GLUOMEM_STORAGE__DSN") or storage_cfg.dsn
+    else:
+        cfg = _config_from(args)
+        schema = args.schema or cfg.storage.postgres_schema
+        vector_dim = args.vector_dim if args.vector_dim is not None else cfg.storage.vector_dim
+        raw_dsn = args.dsn or cfg.storage.dsn
     sql = getattr(args, "sql", False)
-    dsn = args.dsn or cfg.storage.dsn or ("postgresql+psycopg://localhost/gluomem" if sql else None)
+    dsn = raw_dsn or ("postgresql+psycopg://localhost/gluomem" if sql else None)
     if not dsn:
         print("gluomem migrate: pass --dsn or set storage.dsn", file=sys.stderr)
         return 1
@@ -293,6 +313,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     from pathlib import Path
 
     from gluomem.embedding.providers import make_embedder
+    from gluomem.embedding.reranker import make_reranker
     from gluomem.extras import require
     from gluomem.frames.store import FrameStore
     from gluomem.kg.graph import KnowledgeGraph
@@ -308,6 +329,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     configure_logging()
     cfg = _config_from(args)
     embedder = make_embedder(cfg)
+    reranker = make_reranker(cfg) if cfg.search.rerank.enabled else None
     extractors = make_extractors(cfg)
     db = MindDB.from_config(cfg, path_override=args.db)
     try:
@@ -324,6 +346,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
             kg=kg,
             queue=queue,
             extractors=extractors,
+            reranker=reranker,
         )
         uvicorn.run(app, host=args.host, port=args.port)
         return 0
@@ -402,8 +425,17 @@ def _cmd_hook(args: argparse.Namespace) -> int:
     from gluomem.client.sdk import EmbeddedMemoryClient, GluoMemClient
     from gluomem.harnesses.hooks import run_hook_cli
 
-    if args.hook_command not in ("recall", "capture"):
-        print("gluomem hook: pick recall or capture", file=sys.stderr)
+    if args.hook_command not in (
+        "recall",
+        "capture",
+        "session_start",
+        "pre_compact",
+        "post_compact",
+    ):
+        print(
+            "gluomem hook: pick recall, capture, session_start, pre_compact, or post_compact",
+            file=sys.stderr,
+        )
         return 1
     scope = _scope_from_cli_args(args)
     raw_stdin = sys.stdin.read()
@@ -463,6 +495,21 @@ def _add_hook_parser(sub: argparse._SubParsersAction) -> None:
         help="enqueue durable background job instead of synchronous ingest",
     )
     _add_scope_and_client_args(capture_p)
+
+    session_start_p = hook_sub.add_parser(
+        "session_start", help="compile KV-cache-frozen L0+L1 session prefix"
+    )
+    _add_scope_and_client_args(session_start_p)
+
+    pre_compact_p = hook_sub.add_parser(
+        "pre_compact", help="flush transcript_tail to append-only outbox before compaction"
+    )
+    _add_scope_and_client_args(pre_compact_p)
+
+    post_compact_p = hook_sub.add_parser(
+        "post_compact", help="render post-compaction constraint reinjection block"
+    )
+    _add_scope_and_client_args(post_compact_p)
 
 
 def main(argv: list[str] | None = None) -> int:
