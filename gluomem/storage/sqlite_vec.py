@@ -16,6 +16,7 @@ from gluomem.storage.backend import (
 from gluomem.storage.scope import (
     MemoryScope,
     eligible_sql,
+    kinds_sql,
     resolve_scope,
     scope_sql,
 )
@@ -59,6 +60,7 @@ class SqliteVecStore:
         *,
         scope: MemoryScope | None = None,
         now_iso: str | None = None,
+        kinds: Sequence[str] | None = None,
     ) -> list[tuple[int, float]]:
         if k <= 0:
             return []
@@ -66,6 +68,7 @@ class SqliteVecStore:
         blob = f32.tobytes()
         eff_scope = resolve_scope(scope)
         eff_now = format_now_iso(now_iso)
+        kind_clause, kind_params = kinds_sql(kinds, "m")
         if self.table == "memory_frames_vec":
             join = "JOIN memory_frames_vec v ON v.rowid = m.id"
         else:
@@ -76,10 +79,12 @@ class SqliteVecStore:
         sql = (
             "SELECT v.rowid AS rowid, vec_distance_L2(v.embedding, ?) AS distance "
             f"FROM memory_frames m {join} "
-            f"WHERE {scope_sql('m')} AND {eligible_sql('m')} "
+            f"WHERE {scope_sql('m')} AND {eligible_sql('m')}{kind_clause} "
             "ORDER BY distance ASC, v.rowid ASC LIMIT ?"
         )
-        rows = self._conn.execute(sql, (blob, *eff_scope.as_tuple(), eff_now, int(k))).fetchall()
+        rows = self._conn.execute(
+            sql, (blob, *eff_scope.as_tuple(), eff_now, *kind_params, int(k))
+        ).fetchall()
         return [(int(r[0]), float(r[1])) for r in rows]
 
     def delete(self, rowid: int, *, commit: bool = True) -> None:

@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Literal, assert_never
@@ -67,7 +67,11 @@ from gluomem.storage.scope import (
 )
 from gluomem.timeutil import now_utc_iso, parse_utc, to_storage
 from gluomem.write import gate as write_gate
-from gluomem.write.cognify import link_and_retire_resolved, resolve_cognify_result
+from gluomem.write.cognify import (
+    link_and_retire_resolved,
+    resolve_cognify_result,
+    store_pending_cognify,
+)
 from gluomem.write.gate import Scanner, make_scanner
 from gluomem.write.source_binding import (
     MessageSegment,
@@ -756,20 +760,22 @@ def prepare_source_event(
         scoped_event.source_type == "explicit_memory" and scoped_event.kind is not None
     )
     for claim in claims:
-        if kg is not None and eff_cfg.write.cognify.enabled:
-            if claim.entities or claim.relations:
-                cognified.append(
-                    CognifyResult(
-                        entities=list(claim.entities),
-                        relations=list(claim.relations),
-                    )
+        if eff_cfg.write.cognify.enabled and (claim.entities or claim.relations):
+            cognified.append(
+                CognifyResult(
+                    entities=list(claim.entities),
+                    relations=list(claim.relations),
                 )
-            elif active_ext is not None and not used_single_pass:
-                if on_progress is not None:
-                    on_progress()
-                cognified.append(active_ext.cognify(claim.content))
-            else:
-                cognified.append(None)
+            )
+        elif (
+            kg is not None
+            and eff_cfg.write.cognify.enabled
+            and active_ext is not None
+            and not used_single_pass
+        ):
+            if on_progress is not None:
+                on_progress()
+            cognified.append(active_ext.cognify(claim.content))
         else:
             cognified.append(None)
 
@@ -879,6 +885,55 @@ def _follow_db_supersession(
     return cur if cur.status == "active" else None
 
 
+def _base_authority_rank(source: FrameSource, untrusted_sources: Collection[str]) -> int:
+    if source in untrusted_sources:
+        return 0
+    match source:
+        case "import":
+            return 0
+        case "agent_inferred":
+            return 1
+        case "tool_verified" | "system" | "workspace" | "team_sync":
+            return 2
+        case "user_stated" | "personal":
+            return 3
+        case _ as unreachable:  # pragma: no cover
+            assert_never(unreachable)
+
+
+def _incoming_authority_rank(
+    source: FrameSource,
+    untrusted_sources: Collection[str],
+    *,
+    pinned: bool,
+    is_explicit_memory: bool,
+) -> int:
+    if pinned or is_explicit_memory:
+        return 4
+    return _base_authority_rank(source, untrusted_sources)
+
+
+def _target_authority_rank(target: Frame, untrusted_sources: Collection[str]) -> int:
+    if target.pinned:
+        return 4
+    base = _base_authority_rank(target.source, untrusted_sources)
+    if target.verified_by_user:
+        return max(base, 3)
+    return base
+
+
+def _raw_event_texts(event: SourceEvent) -> list[str]:
+    texts: list[str] = []
+    if event.messages:
+        for msg in event.messages:
+            raw = msg.content.strip()
+            if raw:
+                texts.append(raw)
+    elif event.content and event.content.strip():
+        texts.append(event.content.strip())
+    return texts
+
+
 def commit_source_event(
     prepared_event: PreparedSourceEvent,
     *,
@@ -888,7 +943,7 @@ def commit_source_event(
 ) -> IngestEventResult:
     """Phase 2: Short atomic DB write transaction for a prepared SourceEvent."""
     # Circular dependency: write.outbox imports SourceEvent and _canonical_event_payload from here.
-    from gluomem.write.outbox import mark_event_outbox_consolidated
+    from gluomem.write.outbox import scrub_event_outbox
 
     backend = store._backend
     event = prepared_event.event
@@ -965,6 +1020,21 @@ def commit_source_event(
         superseded_in_batch: set[int] = set()
         had_rejected_or_quarantined = False
 
+        # Check raw input turns against tombstones even when zero claims were extracted
+        # (e.g., an assistant-only replay of forgotten text).
+        for raw_text in _raw_event_texts(event):
+            raw_chash = content_hash(raw_text)
+            if is_suppressed_by_tombstone(
+                backend,
+                scope=scope,
+                content_hash_val=raw_chash,
+                suppression_key_val=suppression_key(raw_text),
+                event_id=event.event_id,
+                force_reassert=event.force_reassert,
+            ):
+                if raw_chash not in result.suppressed_hashes:
+                    result.suppressed_hashes.append(raw_chash)
+
         for idx, (claim, index, verdict, cognify_res, decision) in enumerate(
             zip(claims, prepared, verdicts, cognified, decisions, strict=True)
         ):
@@ -977,10 +1047,17 @@ def commit_source_event(
                 event_id=event.event_id,
                 force_reassert=event.force_reassert,
             ):
-                result.suppressed_hashes.append(chash)
+                if chash not in result.suppressed_hashes:
+                    result.suppressed_hashes.append(chash)
                 continue
 
             claim_source: FrameSource = claim.frame_source or default_frame_source
+            incoming_rank = _incoming_authority_rank(
+                claim_source,
+                untrusted_sources,
+                pinned=event.pinned,
+                is_explicit_memory=event.source_type == "explicit_memory",
+            )
             allowed_ids = allowed_list[idx] if idx < len(allowed_list) else None
 
             raw_tid = decision.target_frame_id
@@ -1066,7 +1143,10 @@ def commit_source_event(
                 case "REFINE":
                     refine_target = target_frame or concurrent_latest
                     if refine_target is not None:
-                        if not needs_review and verdict.score < eff_cfg.safety.block_threshold:
+                        if incoming_rank < _target_authority_rank(refine_target, untrusted_sources):
+                            needs_review = True
+                            conflicts_with_id = refine_target.id
+                        elif not needs_review and verdict.score < eff_cfg.safety.block_threshold:
                             admit_frame_type = "P"
                             admit_base_id = (
                                 refine_target.id
@@ -1084,12 +1164,7 @@ def commit_source_event(
                         needs_review = True
                         conflicts_with_id = concurrent_latest.id
                     elif target_frame is not None:
-                        untrusted_conflict = (
-                            claim_source in untrusted_sources
-                            and target_frame.source not in untrusted_sources
-                            and not (event.pinned or event.source_type == "explicit_memory")
-                        )
-                        if untrusted_conflict:
+                        if incoming_rank < _target_authority_rank(target_frame, untrusted_sources):
                             needs_review = True
                         if needs_review:
                             conflicts_with_id = target_frame.id
@@ -1159,23 +1234,21 @@ def commit_source_event(
                 and frame.status == "active"
                 and is_recall_eligible(frame)
             ):
-                store._record_lineage(
-                    frame.id, target_frame, target_frame.content_hash, "supersede"
-                )
-                frame_lifecycle._scrub_frames(
+                superseded_ids = frame_lifecycle.supersede_frame_and_dependents(
                     store,
-                    [target_frame],
+                    target_frame,
+                    frame.id,
                     scope=scope,
-                    status="superseded",
+                    kg=kg,
                     exclude_event_row_id=result.event_row_id,
                 )
-                store._update(target_frame.id, scope, superseded_by=frame.id)
-                store._update(frame.id, scope, supersedes=target_frame.id)
                 bump_scope_generation(backend, scope)
                 frame = store.get_frame(frame.id, scope=scope)
-                effective_target[target_frame.id] = frame.id
-                superseded_in_batch.add(target_frame.id)
-                result.frames = [f for f in result.frames if f.id != target_frame.id]
+                for sid in superseded_ids:
+                    effective_target[sid] = frame.id
+                    superseded_in_batch.add(sid)
+                superseded_set = set(superseded_ids)
+                result.frames = [f for f in result.frames if f.id not in superseded_set]
             elif (
                 should_supersede_target
                 and target_frame is not None
@@ -1185,15 +1258,20 @@ def commit_source_event(
                 store._update(frame.id, scope, conflicts_with=target_frame.id)
                 frame = store.get_frame(frame.id, scope=scope)
 
-            if cognify_res is not None and kg is not None and is_recall_eligible(frame):
-                resolved = resolve_cognify_result(
-                    cognify_res,
-                    kg=kg,
-                    cfg=eff_cfg,
-                    valid_from=frame.event_time,
-                    scope=scope,
-                )
-                link_and_retire_resolved(resolved, frame.id, kg=kg, cfg=eff_cfg, scope=scope)
+            if cognify_res is not None:
+                if kg is not None and is_recall_eligible(frame):
+                    resolved = resolve_cognify_result(
+                        cognify_res,
+                        kg=kg,
+                        cfg=eff_cfg,
+                        valid_from=frame.event_time,
+                        scope=scope,
+                    )
+                    link_and_retire_resolved(resolved, frame.id, kg=kg, cfg=eff_cfg, scope=scope)
+                elif frame.status == "candidate" and (
+                    cognify_res.entities or cognify_res.relations
+                ):
+                    store_pending_cognify(backend, frame.id, cognify_res)
             _insert_provenance(
                 backend,
                 scope=scope,
@@ -1206,7 +1284,7 @@ def commit_source_event(
             if frame.id not in {f.id for f in result.frames}:
                 result.frames.append(frame)
 
-        mark_event_outbox_consolidated(backend, result.event_row_id, scope=scope)
+        scrub_event_outbox(backend, source_event_id=result.event_row_id, scope=scope)
         # Suppressed/rejected envelopes are receipts, not a second plaintext store.
         if result.suppressed_hashes or had_rejected_or_quarantined:
             redact_event_payload(

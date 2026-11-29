@@ -1322,6 +1322,9 @@ class EmbeddedMemoryClient:
                 action=req.action,
                 edited_content=req.edited_content,
                 scope=eff_scope,
+                kg=self.kg,
+                cfg=self.cfg,
+                extractors=self.extractors,
             )
             return ReviewResponse(action=req.action, frame=self._frames([frame], eff_scope)[0])
 
@@ -1336,7 +1339,15 @@ class EmbeddedMemoryClient:
         def _op() -> CorrectResponse:
             eff_scope = self._scope(scope)
             req = CorrectRequest.model_validate({"new_content": new_content})
-            result = correct_memory(self.store, frame_id, req.new_content, scope=eff_scope)
+            result = correct_memory(
+                self.store,
+                frame_id,
+                req.new_content,
+                scope=eff_scope,
+                kg=self.kg,
+                cfg=self.cfg,
+                extractors=self.extractors,
+            )
             old, new = self._frames([result.superseded_frame, result.replacement_frame], eff_scope)
             return CorrectResponse(
                 superseded_frame=old,

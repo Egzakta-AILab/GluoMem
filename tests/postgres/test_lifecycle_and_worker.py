@@ -254,3 +254,55 @@ def test_postgres_concurrent_job_queue_and_worker_generation_fencing(
     assert completed.attempt_count == 2
     active = [f.content for f in scoped_store.all_frames(scope=scope) if f.status == "active"]
     assert active == [queued_text]
+
+
+def test_postgres_two_connection_uncommitted_scope_lease_serialization(
+    mind_db: MindDB,
+    pg_dsn: str,
+) -> None:
+    """An uncommitted lease on scope_A blocks Conn 2 from leasing another job in scope_A."""
+    schema = mind_db.backend.postgres_schema  # type: ignore[attr-defined]
+    scope_a = MemoryScope("egzakta", "lease-lock-a", "personal")
+    scope_b = MemoryScope("egzakta", "lease-lock-b", "personal")
+
+    h1 = MindDB(backend_type="postgres", dsn=pg_dsn, postgres_schema=schema, dim=384)
+    h2 = MindDB(backend_type="postgres", dsn=pg_dsn, postgres_schema=schema, dim=384)
+    try:
+        q1 = JobQueue(h1.backend, max_pending_per_scope=10)
+        q2 = JobQueue(h2.backend, max_pending_per_scope=10)
+
+        # Case 1: Only scope_A has two queued jobs -> Conn 2 gets None while Conn 1 is uncommitted.
+        job_a1 = q1.enqueue(scope_a, dedup_key="a-only-1", payload={"n": 1})
+        job_a2 = q1.enqueue(scope_a, dedup_key="a-only-2", payload={"n": 2})
+
+        with h1.backend.transaction():
+            leased_1 = q1.lease_next("w1")
+            assert leased_1 is not None and leased_1.id == job_a1.id
+            assert q2.lease_next("w2") is None
+
+        # After Conn 1 commits, scope_A still has job_a1 leased, so Conn 2 still gets None.
+        assert q2.lease_next("w2") is None
+        q1.complete(leased_1.id, worker_id="w1", attempt_count=leased_1.attempt_count)
+
+        # Case 2: Both scope_A (job_a2, job_a3) and scope_B (job_b1) queued ->
+        # while Conn 1 holds uncommitted lease on scope_A, Conn 2 skips scope_A and leases scope_B.
+        job_a3 = q1.enqueue(scope_a, dedup_key="a-only-3", payload={"n": 3})
+        job_b1 = q1.enqueue(scope_b, dedup_key="b-only-1", payload={"n": 4})
+
+        with h1.backend.transaction():
+            leased_a2 = q1.lease_next("w1")
+            assert leased_a2 is not None and leased_a2.id == job_a2.id
+            leased_b1 = q2.lease_next("w2")
+            assert leased_b1 is not None and leased_b1.id == job_b1.id
+            assert leased_b1.scope == scope_b
+            # No other scope available; job_a3 remains blocked while scope_A is held.
+            assert q2.lease_next("w2") is None
+
+        q1.complete(leased_a2.id, worker_id="w1", attempt_count=leased_a2.attempt_count)
+        q2.complete(leased_b1.id, worker_id="w2", attempt_count=leased_b1.attempt_count)
+        leased_a3 = q2.lease_next("w2")
+        assert leased_a3 is not None and leased_a3.id == job_a3.id
+        q2.complete(leased_a3.id, worker_id="w2", attempt_count=leased_a3.attempt_count)
+    finally:
+        h1.close()
+        h2.close()

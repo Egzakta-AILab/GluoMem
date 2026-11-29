@@ -383,6 +383,13 @@ def build_metadata(dim: int = 384) -> sa.MetaData:
     )
     index("idx_memory_jobs_status_lease", jobs, "status", "lease_expires_at")
     index("idx_memory_jobs_scope", jobs, *_SCOPE, "status")
+    index(
+        "idx_memory_jobs_one_leased_per_scope",
+        jobs,
+        *_SCOPE,
+        unique=True,
+        postgresql_where=sa.text("status = 'leased'"),
+    )
     working = table(
         "working_memory_states",
         ident(),
@@ -420,6 +427,8 @@ def build_metadata(dim: int = 384) -> sa.MetaData:
         text("pitfalls_json", "[]", nullable=False),
         text("verification_status", "hypothesis", nullable=False),
         text("receipts_json", "[]", nullable=False),
+        integer("procedure_revision", "1"),
+        text("definition_hash", "", nullable=False),
         stamp("updated_at"),
         sa.CheckConstraint("verification_status IN ('hypothesis','supported','tested','refuted')"),
     )

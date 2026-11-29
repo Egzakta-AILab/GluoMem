@@ -30,12 +30,14 @@ from gluomem.context import (
     upsert_working_state,
     verify_fact_recovery,
 )
+from gluomem.embedding.providers import MockEmbedder
 from gluomem.frames.lifecycle import (
     correct_memory,
     forget_memory,
     forget_scope,
     retract_source,
 )
+from gluomem.frames.review import review_memory
 from gluomem.frames.sessions import list_active_sessions, update_session_summary
 from gluomem.frames.store import FrameStore
 from gluomem.service.jobs import JobQueue
@@ -625,6 +627,254 @@ def test_dream_audit_provenance_verified_folding_erasure_refresh_and_worker(
         )
         is None
     )
+
+
+def test_dream_audit_two_connection_forget_race_fenced(
+    tmp_path: Path, mock_embedder: MockEmbedder, cfg: AppConfig
+) -> None:
+    db_path = tmp_path / "dream_race.mind"
+    db1 = MindDB(db_path, dim=384)
+    db2 = MindDB(db_path, dim=384)
+    try:
+        store1 = FrameStore(db1, embedder=mock_embedder, chunking=cfg.chunking)
+        store2 = FrameStore(db2, embedder=mock_embedder, chunking=cfg.chunking)
+
+        # Case 1: Sole frame in a session is forgotten by conn2 right before audit commits summary.
+        sole_secret = store1.create_i_frame("gop-race-sole", "Top secret launch code ORION-9182")
+        # Case 2: One of two frames is forgotten by conn2 right before audit commits summary.
+        partial_secret = store1.create_i_frame("gop-race-partial", "Secret credential TITAN-4421")
+        partial_public = store1.create_i_frame(
+            "gop-race-partial", "Public health endpoint is /healthz"
+        )
+
+        interleaved_gops: list[str] = []
+
+        def _forget_on_conn2(gop_id: str) -> None:
+            interleaved_gops.append(gop_id)
+            if gop_id == "gop-race-sole":
+                forget_memory(store2, sole_secret.id)
+            elif gop_id == "gop-race-partial":
+                forget_memory(store2, partial_secret.id)
+
+        run_dream_audit(store1, cfg=cfg, before_summary_commit=_forget_on_conn2)
+        assert "gop-race-sole" in interleaved_gops
+        assert "gop-race-partial" in interleaved_gops
+
+        sole_summary = db2.scalar(
+            f"SELECT summary FROM sessions WHERE {scope_sql()} AND gop_id = ?",
+            (*store2.scope.as_tuple(), "gop-race-sole"),
+        )
+        assert sole_summary is None
+
+        partial_summary = db2.scalar(
+            f"SELECT summary FROM sessions WHERE {scope_sql()} AND gop_id = ?",
+            (*store2.scope.as_tuple(), "gop-race-partial"),
+        )
+        assert partial_summary is not None
+        assert "TITAN-4421" not in str(partial_summary)
+        assert partial_public.content in str(partial_summary)
+
+        compiled = compile_session_context(store2)
+        assert "ORION-9182" not in compiled.l1_text
+        assert "ORION-9182" not in compiled.system_prefix
+        assert "TITAN-4421" not in compiled.l1_text
+        assert "TITAN-4421" not in compiled.system_prefix
+        assert "/healthz" in compiled.l1_text
+    finally:
+        db1.close()
+        db2.close()
+
+
+def test_dream_audit_bounds_session_and_p_frame_scans(
+    mind_db: MindDB, frame_store: FrameStore
+) -> None:
+    for idx in range(100):
+        frame_store.create_i_frame(f"sess-{idx:03d}", f"Session {idx} architecture note")
+
+    report = run_dream_audit(frame_store, max_frames=5)
+    assert len(report.refreshed_session_gops) == 5
+    assert len(report.scrubbed_session_gops) == 0
+    summarized = int(
+        mind_db.scalar(
+            f"SELECT COUNT(*) FROM sessions WHERE {scope_sql()} AND summary IS NOT NULL",
+            frame_store.scope.as_tuple(),
+        )
+        or 0
+    )
+    assert summarized == 5
+
+    # Explicit max_sessions overrides the max_frames-derived default
+    report_2 = run_dream_audit(frame_store, max_frames=50, max_sessions=3)
+    assert len(report_2.refreshed_session_gops) == 3
+    summarized_after = int(
+        mind_db.scalar(
+            f"SELECT COUNT(*) FROM sessions WHERE {scope_sql()} AND summary IS NOT NULL",
+            frame_store.scope.as_tuple(),
+        )
+        or 0
+    )
+    assert summarized_after == 8
+
+    # Step B P-frame folding is also bounded by max_sessions
+    fold_cfg = AppConfig(
+        write=WriteConfig(compaction=CompactionConfig(p_frame_trigger=1, keep_recent=0))
+    )
+    for idx in range(5):
+        gop = f"fold-bounded-{idx}"
+        base = frame_store.create_i_frame(gop, f"Base {idx}")
+        frame_store.create_p_frame(gop, f"Delta A {idx}", base_id=base.id)
+        frame_store.create_p_frame(gop, f"Delta B {idx}", base_id=base.id)
+
+    fold_report = run_dream_audit(frame_store, cfg=fold_cfg, max_frames=50, max_sessions=2)
+    assert len(fold_report.folded_gops) == 2
+
+
+def test_procedures_revision_invalidation_on_edit_and_external_frame_mutation(
+    mind_db: MindDB, frame_store: FrameStore
+) -> None:
+    proc = record_procedure(
+        frame_store,
+        name="run-db-migrate",
+        content="Run alembic upgrade head after taking snapshot",
+        trigger_condition="before releasing schema migration",
+        steps=("pg_dump snapshot", "alembic upgrade head"),
+        environment={"os": "linux", "db": "postgres"},
+    )
+    assert proc.procedure_revision == 1
+    assert proc.definition_hash
+    assert proc.verification_status == "hypothesis"
+    assert proc.receipts == ()
+
+    # Execute passing run on revision 1 -> tested with revision-1 receipt
+    tested_v1 = record_procedure_execution(
+        frame_store,
+        proc.frame_id,
+        action="alembic upgrade head",
+        expected="exit 0",
+        actual="migrated to 0004",
+        passed=True,
+        environment={"os": "linux", "db": "postgres"},
+    )
+    assert tested_v1.verification_status == "tested"
+    assert tested_v1.procedure_revision == 1
+    assert len(tested_v1.receipts) == 1
+    assert tested_v1.receipts[0].procedure_revision == 1
+
+    # Idempotent re-record with identical definition preserves revision, status, and receipts
+    same = record_procedure(
+        frame_store,
+        name="run-db-migrate",
+        content="Run alembic upgrade head after taking snapshot",
+        trigger_condition="before releasing schema migration",
+        steps=("pg_dump snapshot", "alembic upgrade head"),
+        environment={"os": "linux", "db": "postgres"},
+    )
+    assert same.procedure_revision == 1
+    assert same.verification_status == "tested"
+    assert len(same.receipts) == 1
+
+    # Material edit (body, steps, environment) bumps revision and invalidates prior verification
+    edited_v2 = record_procedure(
+        frame_store,
+        name="run-db-migrate",
+        content="Run alembic upgrade head --sql dry-run then apply",
+        trigger_condition="before releasing schema migration",
+        steps=("pg_dump snapshot", "alembic upgrade head --sql", "alembic upgrade head"),
+        environment={"os": "linux", "db": "postgres-16"},
+    )
+    assert edited_v2.frame_id == proc.frame_id
+    assert edited_v2.procedure_revision == 2
+    assert edited_v2.definition_hash != tested_v1.definition_hash
+    assert edited_v2.verification_status == "hypothesis"
+    assert edited_v2.receipts == ()
+    assert list_procedures(frame_store, statuses=("tested",)) == []
+
+    # Fresh passing run on revision 2 re-establishes tested status bound to revision 2
+    tested_v2 = record_procedure_execution(
+        frame_store,
+        proc.frame_id,
+        action="alembic upgrade head",
+        expected="exit 0",
+        actual="dry-run ok and upgraded",
+        passed=True,
+        environment={"os": "linux", "db": "postgres-16"},
+    )
+    assert tested_v2.verification_status == "tested"
+    assert tested_v2.procedure_revision == 2
+    assert len(tested_v2.receipts) == 1
+    assert tested_v2.receipts[0].procedure_revision == 2
+    assert [p.frame_id for p in list_procedures(frame_store, statuses=("tested",))] == [
+        proc.frame_id
+    ]
+
+    # Material edit with verified_by_user=True resets to 'supported' (never 'tested')
+    edited_v3 = record_procedure(
+        frame_store,
+        name="run-db-migrate",
+        content="Run alembic upgrade head --sql dry-run then apply",
+        trigger_condition="before releasing production schema migration",
+        steps=("pg_dump snapshot", "alembic upgrade head --sql", "alembic upgrade head"),
+        environment={"os": "linux", "db": "postgres-16"},
+        verified_by_user=True,
+    )
+    assert edited_v3.procedure_revision == 3
+    assert edited_v3.verification_status == "supported"
+    assert edited_v3.receipts == ()
+
+    # Re-verify revision 3 to tested, then externally mutate memory_frames.content directly
+    tested_v3 = record_procedure_execution(
+        frame_store,
+        proc.frame_id,
+        action="alembic upgrade head",
+        expected="exit 0",
+        actual="verified v3",
+        passed=True,
+        environment={"os": "linux", "db": "postgres-16"},
+    )
+    assert tested_v3.verification_status == "tested"
+
+    mind_db.execute(
+        f"UPDATE memory_frames SET content = ?, verified_by_user = 0 "
+        f"WHERE id = ? AND {scope_sql()}",
+        ("Externally altered procedure instructions", proc.frame_id, *frame_store.scope.as_tuple()),
+    )
+    mind_db.commit()
+
+    mutated = get_procedure(frame_store, proc.frame_id)
+    assert mutated.verification_status == "hypothesis"
+    assert mutated.receipts == ()
+    assert list_procedures(frame_store, statuses=("tested",)) == []
+    assert [p.frame_id for p in list_procedures(frame_store, statuses=("hypothesis",))] == [
+        proc.frame_id
+    ]
+
+    # Also verify external edit via review_memory(action='edit') never leaves status 'tested'
+    tested_again = record_procedure_execution(
+        frame_store,
+        proc.frame_id,
+        action="alembic upgrade head",
+        expected="exit 0",
+        actual="verified after mutation",
+        passed=True,
+        environment={"os": "linux", "db": "postgres-16"},
+    )
+    assert tested_again.verification_status == "tested"
+    assert tested_again.procedure_revision == 4
+
+    frame_store.set_status(proc.frame_id, "candidate")
+    review_memory(
+        frame_store,
+        proc.frame_id,
+        action="edit",
+        edited_content="User-edited procedure body via review_memory",
+    )
+    after_review_edit = get_procedure(frame_store, proc.frame_id)
+    assert after_review_edit.verification_status == "supported"
+    assert after_review_edit.receipts == ()
+    assert list_procedures(frame_store, statuses=("tested",)) == []
+    assert [p.frame_id for p in list_procedures(frame_store, statuses=("supported",))] == [
+        proc.frame_id
+    ]
 
 
 def _load_hermes_provider_module(monkeypatch: pytest.MonkeyPatch) -> Any:

@@ -21,6 +21,7 @@ from gluomem.storage.like import search_like
 from gluomem.storage.scope import (
     MemoryScope,
     eligible_sql,
+    kinds_sql,
     resolve_scope,
     scope_sql,
 )
@@ -388,12 +389,14 @@ class PgVectorStore:
         *,
         scope: MemoryScope | None = None,
         now_iso: str | None = None,
+        kinds: Sequence[str] | None = None,
     ) -> list[tuple[int, float]]:
         if k <= 0:
             return []
         f32 = assert_dim(query, self.dim)
         eff_scope = resolve_scope(scope)
         eff_now = format_now_iso(now_iso)
+        kind_clause, kind_params = kinds_sql(kinds, "m")
         if self.table == "memory_frames_vec":
             join = "FROM memory_frames_vec v JOIN memory_frames m ON m.id = v.rowid"
         else:
@@ -404,10 +407,12 @@ class PgVectorStore:
             )
         sql = (
             f"SELECT v.rowid AS rowid, (v.embedding <-> ?) AS distance {join} "
-            f"WHERE {scope_sql('m')} AND {eligible_sql('m')} "
+            f"WHERE {scope_sql('m')} AND {eligible_sql('m')}{kind_clause} "
             "ORDER BY v.embedding <-> ? ASC, v.rowid ASC LIMIT ?"
         )
-        rows = self._backend.fetchall(sql, (f32, *eff_scope.as_tuple(), eff_now, f32, int(k)))
+        rows = self._backend.fetchall(
+            sql, (f32, *eff_scope.as_tuple(), eff_now, *kind_params, f32, int(k))
+        )
         return [(int(r["rowid"]), float(r["distance"])) for r in rows]
 
     def delete(self, rowid: int, *, commit: bool = True) -> None:
@@ -480,6 +485,7 @@ class PgTsVectorStore:
         scope: MemoryScope | None = None,
         now_iso: str | None = None,
         match_any: bool = False,
+        kinds: Sequence[str] | None = None,
     ) -> list[int]:
         if not sanitized_query or limit <= 0:
             return []
@@ -491,6 +497,7 @@ class PgTsVectorStore:
             return []
         eff_scope = resolve_scope(scope)
         eff_now = format_now_iso(now_iso)
+        kind_clause, kind_params = kinds_sql(kinds, "m")
         # plainto_tsquery always AND-s its terms, so the any-term form uses only the folded query.
         if match_any:
             tsq_expr = "to_tsquery('simple', ?)"
@@ -502,13 +509,14 @@ class PgTsVectorStore:
             f"SELECT f.rowid AS rowid FROM memory_frames_fts f "
             f"JOIN memory_frames m ON m.id = f.rowid "
             f"WHERE f.tsv @@ {tsq_expr} "
-            f"AND {scope_sql('m')} AND {eligible_sql('m')} "
+            f"AND {scope_sql('m')} AND {eligible_sql('m')}{kind_clause} "
             f"ORDER BY ts_rank_cd(f.tsv, {tsq_expr}) DESC, f.rowid ASC "
             f"LIMIT ?",
             (
                 *tsq_params,
                 *eff_scope.as_tuple(),
                 eff_now,
+                *kind_params,
                 *tsq_params,
                 int(limit),
             ),
@@ -522,8 +530,9 @@ class PgTsVectorStore:
         *,
         scope: MemoryScope | None = None,
         now_iso: str | None = None,
+        kinds: Sequence[str] | None = None,
     ) -> list[int]:
-        return search_like(self._backend, query, limit, scope=scope, now=now_iso)
+        return search_like(self._backend, query, limit, scope=scope, now=now_iso, kinds=kinds)
 
     def get_text(self, rowid: int) -> str | None:
         val = self._backend.scalar(

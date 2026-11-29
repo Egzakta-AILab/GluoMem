@@ -689,7 +689,14 @@ def create_app(
         rt: Annotated[_Runtime, Depends(runtime)],
     ) -> ReviewResponse:
         frame = review_memory(
-            rt.store, frame_id, action=req.action, edited_content=req.edited_content, scope=scope
+            rt.store,
+            frame_id,
+            action=req.action,
+            edited_content=req.edited_content,
+            scope=scope,
+            kg=rt.kg,
+            cfg=cfg,
+            extractors=extractors,
         )
         return ReviewResponse(action=req.action, frame=rt._frames([frame], scope)[0])
 
@@ -700,7 +707,15 @@ def create_app(
         scope: Annotated[MemoryScope, Depends(require_scope)],
         rt: Annotated[_Runtime, Depends(runtime)],
     ) -> CorrectResponse:
-        result = correct_memory(rt.store, frame_id, req.new_content, scope=scope)
+        result = correct_memory(
+            rt.store,
+            frame_id,
+            req.new_content,
+            scope=scope,
+            kg=rt.kg,
+            cfg=cfg,
+            extractors=extractors,
+        )
         old, new = rt._frames([result.superseded_frame, result.replacement_frame], scope)
         return CorrectResponse(
             superseded_frame=old, replacement_frame=new, scope_generation=result.scope_generation

@@ -82,6 +82,7 @@ class VectorStore(Protocol):
         *,
         scope: MemoryScope | None = None,
         now_iso: str | None = None,
+        kinds: Sequence[str] | None = None,
     ) -> list[tuple[int, float]]: ...
 
     def delete(self, rowid: int, *, commit: bool = True) -> None: ...
@@ -113,6 +114,7 @@ class FtsStore(Protocol):
         scope: MemoryScope | None = None,
         now_iso: str | None = None,
         match_any: bool = False,
+        kinds: Sequence[str] | None = None,
     ) -> list[int]: ...
 
     def search_like(
@@ -122,6 +124,7 @@ class FtsStore(Protocol):
         *,
         scope: MemoryScope | None = None,
         now_iso: str | None = None,
+        kinds: Sequence[str] | None = None,
     ) -> list[int]: ...
 
     def get_text(self, rowid: int) -> str | None: ...

@@ -47,6 +47,7 @@ def test_migration_cli(command: str, capsys: pytest.CaptureFixture[str]) -> None
             assert "idx_frames_vec_hnsw" in output
             assert "CREATE TABLE source_retractions" in output
             assert "ADD COLUMN payload_hash" in output
+            assert "idx_memory_jobs_one_leased_per_scope" in output
             assert "ADD COLUMN conflicts_with" in output
             assert "ADD COLUMN message_role" in output
             assert "ADD COLUMN observed_at" in output
@@ -56,6 +57,8 @@ def test_migration_cli(command: str, capsys: pytest.CaptureFixture[str]) -> None
             assert "CREATE TABLE working_memory_states" in output
             assert "idx_working_memory_scope_status" in output
             assert "CREATE TABLE procedure_metadata" in output
+            assert "procedure_revision" in output
+            assert "definition_hash" in output
             assert "idx_procedure_meta_scope_status" in output
         else:
             assert (
@@ -84,6 +87,7 @@ def test_v3_offline_downgrade_to_v2_is_fail_closed() -> None:
     assert "Cannot downgrade while episodic outbox turns exist" in sql
     assert "DROP INDEX idx_event_turns_fts_gin;" in sql
     assert "DROP TABLE source_event_turns;" in sql
+    assert "DROP INDEX idx_memory_jobs_one_leased_per_scope;" in sql
     assert "DROP COLUMN payload_hash;" in sql
     assert "DROP COLUMN conflicts_with;" in sql
     assert "DROP COLUMN span_verified;" in sql

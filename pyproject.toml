@@ -1,6 +1,6 @@
 [project]
 name = "gluomem"
-version = "0.1.0"
+version = "0.2.0"
 description = "GluoMem — frame-codec memory engine for AI agents"
 readme = "README.md"
 license = "Apache-2.0"

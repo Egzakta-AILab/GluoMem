@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from gluomem.kg.normalizer import is_functional_predicate, predicate_family
+from gluomem.llm.outputs import CognifyResult
 from gluomem.storage.scope import MemoryScope
 from gluomem.timeutil import utc_key
 
@@ -16,7 +17,8 @@ if TYPE_CHECKING:
 
     from gluomem.config.app_config import AppConfig, KgConfig
     from gluomem.kg.graph import KnowledgeGraph, Relation
-    from gluomem.llm.outputs import CognifyResult, Extractors, KGEntity
+    from gluomem.llm.outputs import Extractors, KGEntity
+    from gluomem.storage.backend import DatabaseBackend
 
 
 _UNTYPED = "unknown"
@@ -275,3 +277,36 @@ def link_and_retire_resolved(
     for rid in resolved.relation_ids:
         kg.link_relation_frame(rid, frame_id, scope=scope)
     return retire_conflicting_relations(resolved.relations, kg=kg, kg_cfg=cfg.kg, scope=scope)
+
+
+def _pending_cognify_key(frame_id: int) -> str:
+    return f"pending_cognify:{int(frame_id)}"
+
+
+def store_pending_cognify(backend: DatabaseBackend, frame_id: int, result: CognifyResult) -> None:
+    """Persist serialized ``CognifyResult`` for a candidate frame in ``meta``."""
+    backend.execute(
+        "INSERT INTO meta(key, value) VALUES (?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value = EXCLUDED.value",
+        (_pending_cognify_key(frame_id), result.model_dump_json()),
+    )
+
+
+def load_pending_cognify(backend: DatabaseBackend, frame_id: int) -> CognifyResult | None:
+    """Read any pending ``CognifyResult`` stored for ``frame_id`` without deleting it."""
+    raw = backend.scalar(
+        "SELECT value FROM meta WHERE key = ?",
+        (_pending_cognify_key(frame_id),),
+    )
+    if raw is None:
+        return None
+    return CognifyResult.model_validate_json(str(raw))
+
+
+def delete_pending_cognify_for_frames(backend: DatabaseBackend, frame_ids: Sequence[int]) -> None:
+    """Delete pending ``CognifyResult`` entries for ``frame_ids`` from ``meta``."""
+    if not frame_ids:
+        return
+    keys = [_pending_cognify_key(fid) for fid in frame_ids]
+    ph = ",".join("?" for _ in keys)
+    backend.execute(f"DELETE FROM meta WHERE key IN ({ph})", keys)

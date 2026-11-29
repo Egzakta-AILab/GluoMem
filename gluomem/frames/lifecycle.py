@@ -6,6 +6,7 @@ import json
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from gluomem.config.app_config import AppConfig
 from gluomem.frames.content_hash import content_hash, suppression_key
 from gluomem.frames.expiry import (
     SweepResult as SweepResult,
@@ -26,6 +27,7 @@ from gluomem.frames.provenance import (
 )
 from gluomem.frames.review import list_review_queue
 from gluomem.frames.source_fences import lock_source
+from gluomem.llm.fake import NullExtractors
 from gluomem.storage.scope import (
     MEMORY_KINDS,
     MemoryKind,
@@ -35,10 +37,16 @@ from gluomem.storage.scope import (
     scope_sql,
 )
 from gluomem.timeutil import now_utc_iso, utc_key
+from gluomem.write.cognify import (
+    delete_pending_cognify_for_frames,
+    link_and_retire_resolved,
+    resolve_cognify_result,
+)
 
 if TYPE_CHECKING:
     from gluomem.frames.store import Frame, FrameStore, LineageEntry
     from gluomem.kg.graph import KnowledgeGraph
+    from gluomem.llm.outputs import CognifyResult, Extractors
     from gluomem.storage.backend import DatabaseBackend
 
 
@@ -336,6 +344,7 @@ def _scrub_frames(
                     "VALUES (?, ?)",
                     (tombstone_id, str(src_key)),
                 )
+    delete_pending_cognify_for_frames(store._backend, ids)
     store._backend.execute(
         f"DELETE FROM procedure_metadata WHERE {scope_sql()} AND frame_id IN ({ph})",
         (*scope.as_tuple(), *ids),
@@ -347,6 +356,50 @@ def _scrub_frames(
         (status, now_s, *scope.as_tuple(), *ids),
     )
     return _retire_orphaned_kg_for_frame(store._backend, ids, scope=scope, now_s=now_s)
+
+
+def supersede_frame_and_dependents(
+    store: FrameStore,
+    target_frame: Frame,
+    new_frame_id: int,
+    *,
+    scope: MemoryScope,
+    kg: KnowledgeGraph | None = None,
+    exclude_event_row_id: int | None = None,
+    operation: str = "supersede",
+) -> list[int]:
+    """Supersede ``target_frame`` and all active/candidate dependent ``P``/``B`` refinements."""
+    del kg  # _scrub_frames retires orphaned KG edges and entities directly via store._backend.
+    eff_scope = resolve_scope(scope, default=store.scope)
+    dependents: list[Frame] = []
+    queue: list[int] = [target_frame.id]
+    seen: set[int] = {target_frame.id, new_frame_id}
+    while queue:
+        cur_id = queue.pop(0)
+        for child in store.frames_based_on(cur_id, scope=eff_scope):
+            if child.id in seen:
+                continue
+            seen.add(child.id)
+            if child.status in ("active", "candidate"):
+                dependents.append(child)
+                queue.append(child.id)
+
+    store._record_lineage(new_frame_id, target_frame, target_frame.content_hash, operation)
+    for dep in dependents:
+        store._record_lineage(new_frame_id, dep, dep.content_hash, "supersede_dependent")
+
+    to_supersede = [target_frame, *dependents]
+    _scrub_frames(
+        store,
+        to_supersede,
+        scope=eff_scope,
+        status="superseded",
+        exclude_event_row_id=exclude_event_row_id,
+    )
+    for old_frame in to_supersede:
+        store._update(old_frame.id, eff_scope, superseded_by=new_frame_id)
+    store._update(new_frame_id, eff_scope, supersedes=target_frame.id)
+    return [f.id for f in to_supersede]
 
 
 def _forget_chain(store: FrameStore, frame_id: int, scope: MemoryScope) -> list[Frame]:
@@ -373,6 +426,8 @@ def correct_memory(
     new_content: str,
     *,
     kg: KnowledgeGraph | None = None,
+    cfg: AppConfig | None = None,
+    extractors: Extractors | None = None,
     scope: MemoryScope | None = None,
     created_at: str | None = None,
     event_time: str | None = None,
@@ -385,13 +440,21 @@ def correct_memory(
     text = new_content.strip()
     if not text or content_hash(text) == (old.content_hash or content_hash(old.indexable_text)):
         raise ValueError("Correction must change the normalized content")
+    eff_cfg = cfg if cfg is not None else AppConfig()
     prepared = store._prepare_index(text)
+    cognify_res: CognifyResult | None = None
+    if (
+        kg is not None
+        and extractors is not None
+        and not isinstance(extractors, NullExtractors)
+        and eff_cfg.write.cognify.enabled
+    ):
+        cognify_res = extractors.cognify(text)
     with store._backend.transaction():
         lock_scope_generation(store._backend, scope)
         old = store.get_frame(frame_id, scope=scope)
         if old.status not in ("active", "candidate"):
             raise ValueError("Only active or candidate memories can be corrected")
-        affected = _forget_chain(store, old.id, scope)
         replacement = store.create_i_frame(
             old.gop_id,
             text,
@@ -409,15 +472,27 @@ def correct_memory(
             deduplicate=False,
             prepared=prepared,
         )
-        store._record_lineage(replacement.id, old, old.content_hash, "correct")
-        _scrub_frames(
+        supersede_frame_and_dependents(
             store,
-            affected,
+            old,
+            replacement.id,
             scope=scope,
-            status="superseded",
+            kg=kg,
+            operation="correct",
         )
-        store._update(old.id, scope, superseded_by=replacement.id)
-        store._update(replacement.id, scope, supersedes=old.id)
+        if (
+            kg is not None
+            and cognify_res is not None
+            and (cognify_res.entities or cognify_res.relations)
+        ):
+            resolved = resolve_cognify_result(
+                cognify_res,
+                kg=kg,
+                cfg=eff_cfg,
+                valid_from=replacement.event_time,
+                scope=scope,
+            )
+            link_and_retire_resolved(resolved, replacement.id, kg=kg, cfg=eff_cfg, scope=scope)
         gen = bump_scope_generation(store._backend, scope)
     return CorrectionResult(
         store.get_frame(old.id, scope=scope), store.get_frame(replacement.id, scope=scope), gen

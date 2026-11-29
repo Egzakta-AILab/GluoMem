@@ -19,6 +19,7 @@ from gluomem.storage.like import search_like
 from gluomem.storage.scope import (
     MemoryScope,
     eligible_sql,
+    kinds_sql,
     resolve_scope,
     scope_sql,
 )
@@ -169,7 +170,17 @@ class SqliteBackend:
                         "CREATE VIRTUAL TABLE IF NOT EXISTS source_event_turns_fts USING fts5("
                         "content, folded_content, content_rowid='id', tokenize='porter unicode61');"
                     )
+                    stmts.append(
+                        "CREATE UNIQUE INDEX IF NOT EXISTS idx_memory_jobs_one_leased_per_scope "
+                        "ON memory_jobs(tenant_id, principal_id, namespace) "
+                        "WHERE status = 'leased';"
+                    )
                 if version < 4:
+                    stmts.append(
+                        "CREATE UNIQUE INDEX IF NOT EXISTS idx_memory_jobs_one_leased_per_scope "
+                        "ON memory_jobs(tenant_id, principal_id, namespace) "
+                        "WHERE status = 'leased';"
+                    )
                     stmts.append(
                         "CREATE TABLE IF NOT EXISTS working_memory_states ("
                         "id INTEGER PRIMARY KEY AUTOINCREMENT, "
@@ -211,6 +222,8 @@ class SqliteBackend:
                         "CHECK(verification_status IN "
                         "('hypothesis','supported','tested','refuted')), "
                         "receipts_json TEXT NOT NULL DEFAULT '[]', "
+                        "procedure_revision INTEGER NOT NULL DEFAULT 1, "
+                        "definition_hash TEXT NOT NULL DEFAULT '', "
                         "updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now')));"
                     )
                     stmts.append(
@@ -373,20 +386,22 @@ class SqliteFts5Store:
         scope: MemoryScope | None = None,
         now_iso: str | None = None,
         match_any: bool = False,
+        kinds: Sequence[str] | None = None,
     ) -> list[int]:
         if not sanitized_query or limit <= 0:
             return []
         eff_scope = resolve_scope(scope)
         eff_now = format_now_iso(now_iso)
+        kind_clause, kind_params = kinds_sql(kinds, "m")
         match_expr = expand_fts5_query(sanitized_query, match_any=match_any) or sanitized_query
         try:
             rows = self._backend.fetchall(
                 "SELECT f.rowid AS rowid FROM memory_frames_fts f "
                 "JOIN memory_frames m ON m.id = f.rowid "
                 f"WHERE memory_frames_fts MATCH ? AND {scope_sql('m')} "
-                f"AND {eligible_sql('m')} "
+                f"AND {eligible_sql('m')}{kind_clause} "
                 "ORDER BY f.rank, f.rowid ASC LIMIT ?",
-                (match_expr, *eff_scope.as_tuple(), eff_now, int(limit)),
+                (match_expr, *eff_scope.as_tuple(), eff_now, *kind_params, int(limit)),
             )
         except sqlite3.OperationalError:
             return []
@@ -399,8 +414,9 @@ class SqliteFts5Store:
         *,
         scope: MemoryScope | None = None,
         now_iso: str | None = None,
+        kinds: Sequence[str] | None = None,
     ) -> list[int]:
-        return search_like(self._backend, query, limit, scope=scope, now=now_iso)
+        return search_like(self._backend, query, limit, scope=scope, now=now_iso, kinds=kinds)
 
     def get_text(self, rowid: int) -> str | None:
         val = self._backend.scalar(

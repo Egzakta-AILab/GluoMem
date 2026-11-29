@@ -20,6 +20,13 @@ def upgrade() -> None:
         "memory_jobs",
         sa.Column("payload_hash", sa.Text(), server_default="", nullable=False),
     )
+    op.create_index(
+        "idx_memory_jobs_one_leased_per_scope",
+        "memory_jobs",
+        ["tenant_id", "principal_id", "namespace"],
+        unique=True,
+        postgresql_where=sa.text("status = 'leased'"),
+    )
     op.add_column(
         "memory_frames",
         sa.Column("conflicts_with", sa.BigInteger(), nullable=True),
@@ -117,4 +124,5 @@ def downgrade() -> None:
     op.drop_column("memory_provenance", "message_role")
     op.drop_constraint("fk_memory_frames_conflicts_with", "memory_frames", type_="foreignkey")
     op.drop_column("memory_frames", "conflicts_with")
+    op.drop_index("idx_memory_jobs_one_leased_per_scope", table_name="memory_jobs")
     op.drop_column("memory_jobs", "payload_hash")

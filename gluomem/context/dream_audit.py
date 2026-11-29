@@ -11,13 +11,19 @@ from typing import TYPE_CHECKING, Any
 
 from gluomem.config.app_config import AppConfig
 from gluomem.frames.eligibility import can_merge_into, is_recall_eligible
-from gluomem.frames.provenance import get_frame_provenance
+from gluomem.frames.generation import (
+    bump_scope_generation,
+    current_scope_generation,
+    lock_scope_generation,
+)
+from gluomem.frames.provenance import ProvenanceRecord, get_frame_provenance
 from gluomem.frames.sessions import update_session_summary
 from gluomem.frames.store import _COLUMNS, Frame, FrameStore
 from gluomem.storage.scope import MemoryScope, resolve_scope, scope_sql
 
 if TYPE_CHECKING:
     from gluomem.kg.graph import KnowledgeGraph
+    from gluomem.storage.backend import DatabaseBackend
 
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_']+")
 _NUMBER_RE = re.compile(r"\d+(?:\.\d+)*")
@@ -220,6 +226,33 @@ def _build_session_summary_from_units(
     return f"{cut}..." if cut else combined[: max_chars - 3] + "..."
 
 
+def _load_retracted_refs(backend: DatabaseBackend, scope: MemoryScope) -> set[str]:
+    retracted_rows = backend.fetchall(
+        f"SELECT source_ref FROM source_retractions WHERE {scope_sql()}",
+        scope.as_tuple(),
+    )
+    return {str(r["source_ref"]) for r in retracted_rows}
+
+
+def _should_demote_frame(
+    store: FrameStore,
+    scope: MemoryScope,
+    frame: Frame,
+    provs: Sequence[ProvenanceRecord],
+    retracted_refs: set[str],
+) -> bool:
+    if not provs:
+        return False
+    if all(p.source_ref in retracted_refs for p in provs):
+        return True
+    if all(not p.span_verified for p in provs):
+        event_ids = [p.source_event_id for p in provs if p.source_event_id is not None]
+        source_text = _load_retained_source_text(store, scope, event_ids)
+        if source_text and _token_overlap_ratio(frame.indexable_text, source_text) < 0.15:
+            return True
+    return False
+
+
 def run_dream_audit(
     store: FrameStore,
     *,
@@ -227,68 +260,109 @@ def run_dream_audit(
     cfg: AppConfig | None = None,
     scope: MemoryScope | None = None,
     max_frames: int = 50,
+    max_sessions: int | None = None,
     fold_p_frames: bool = True,
     fold_builder: Callable[[str, Sequence[str]], str] | None = None,
+    before_summary_commit: Callable[[str], None] | None = None,
 ) -> DreamAuditReport:
     """Run bounded DREAM_AUDIT: provenance audit, verified P-frame folding, and summary refresh."""
     del kg  # Reserved for future KG consistency passes without breaking signature.
     eff_scope = resolve_scope(scope, default=store.scope)
     eff_cfg = cfg if cfg is not None else AppConfig()
+    eff_max_frames = max(0, int(max_frames))
+    eff_max_sessions = (
+        max(1, min(eff_max_frames, 50)) if max_sessions is None else max(0, int(max_sessions))
+    )
     backend = store._backend
+    gen_before = current_scope_generation(backend, eff_scope)
 
     # --- Step A: Transcript / Provenance Support Audit ---
-    retracted_rows = backend.fetchall(
-        f"SELECT source_ref FROM source_retractions WHERE {scope_sql()}",
-        eff_scope.as_tuple(),
-    )
-    retracted_refs = {str(r["source_ref"]) for r in retracted_rows}
+    retracted_refs = _load_retracted_refs(backend, eff_scope)
 
     scanned_frames = 0
-    demoted_frame_ids: list[int] = []
-    if max_frames > 0:
+    candidate_demote_ids: list[int] = []
+    if eff_max_frames > 0:
         audit_rows = backend.fetchall(
             f"SELECT {_COLUMNS} FROM memory_frames "
             f"WHERE {scope_sql()} AND status = 'active' AND verified_by_user = 0 "
             "ORDER BY id DESC LIMIT ?",
-            (*eff_scope.as_tuple(), int(max_frames)),
+            (*eff_scope.as_tuple(), eff_max_frames),
         )
         for row in audit_rows:
             frame = store._row_to_frame(row)
             scanned_frames += 1
             provs = get_frame_provenance(backend, frame.id, scope=eff_scope)
-            if not provs:
-                continue
-            if all(p.source_ref in retracted_refs for p in provs):
-                store.set_status(frame.id, "candidate", scope=eff_scope)
-                demoted_frame_ids.append(frame.id)
-                continue
-            if all(not p.span_verified for p in provs):
-                event_ids = [p.source_event_id for p in provs if p.source_event_id is not None]
-                source_text = _load_retained_source_text(store, eff_scope, event_ids)
-                if source_text and _token_overlap_ratio(frame.indexable_text, source_text) < 0.15:
-                    store.set_status(frame.id, "candidate", scope=eff_scope)
-                    demoted_frame_ids.append(frame.id)
+            if _should_demote_frame(store, eff_scope, frame, provs, retracted_refs):
+                candidate_demote_ids.append(frame.id)
 
-    # --- Step B: Closed-Loop Fact-Recovery P-Frame Folding ---
+    demoted_frame_ids: list[int] = []
+    if candidate_demote_ids:
+        with store.db.transaction():
+            lock_scope_generation(backend, eff_scope)
+            locked_gen = current_scope_generation(backend, eff_scope)
+            retracted_now = (
+                _load_retracted_refs(backend, eff_scope)
+                if locked_gen != gen_before
+                else retracted_refs
+            )
+            for fid in candidate_demote_ids:
+                try:
+                    fresh = store.get_frame(fid, scope=eff_scope)
+                except KeyError:
+                    continue
+                if (
+                    fresh.status != "active"
+                    or fresh.verified_by_user
+                    or fresh.content == "[forgotten]"
+                ):
+                    continue
+                if locked_gen != gen_before:
+                    fresh_provs = get_frame_provenance(backend, fresh.id, scope=eff_scope)
+                    if not _should_demote_frame(
+                        store, eff_scope, fresh, fresh_provs, retracted_now
+                    ):
+                        continue
+                store.set_status(fresh.id, "candidate", scope=eff_scope)
+                demoted_frame_ids.append(fresh.id)
+            if demoted_frame_ids:
+                bump_scope_generation(backend, eff_scope)
+
+    # --- Step B: Closed-Loop Fact-Recovery P-Frame Folding (Bounded) ---
     folded_gops: list[str] = []
     skipped_fold_gops: list[str] = []
-    if fold_p_frames:
+    if fold_p_frames and eff_max_sessions > 0:
         comp = eff_cfg.write.compaction
         trigger = int(comp.p_frame_trigger)
         keep = int(comp.keep_recent)
         sep = comp.separator
 
-        p_rows = backend.fetchall(
-            "SELECT gop_id, id, base_frame_id FROM memory_frames "
+        gop_rows = backend.fetchall(
+            "SELECT gop_id FROM ("
+            "SELECT gop_id FROM memory_frames "
             f"WHERE {scope_sql()} AND frame_type = 'P' AND status = 'active' "
-            "AND base_frame_id IS NOT NULL ORDER BY gop_id ASC, id ASC",
-            eff_scope.as_tuple(),
+            "AND base_frame_id IS NOT NULL "
+            "GROUP BY gop_id, base_frame_id "
+            "HAVING COUNT(*) > ?"
+            ") AS candidate_gops "
+            "GROUP BY gop_id ORDER BY gop_id ASC LIMIT ?",
+            (*eff_scope.as_tuple(), trigger, eff_max_sessions),
         )
+        candidate_gops = [str(r["gop_id"]) for r in gop_rows]
+
         by_gop: dict[str, dict[int, list[int]]] = {}
-        for row in p_rows:
-            by_gop.setdefault(str(row["gop_id"]), {}).setdefault(
-                int(row["base_frame_id"]), []
-            ).append(int(row["id"]))
+        if candidate_gops:
+            gop_marks = ",".join("?" for _ in candidate_gops)
+            p_rows = backend.fetchall(
+                "SELECT gop_id, id, base_frame_id FROM memory_frames "
+                f"WHERE {scope_sql()} AND frame_type = 'P' AND status = 'active' "
+                f"AND base_frame_id IS NOT NULL AND gop_id IN ({gop_marks}) "
+                "ORDER BY gop_id ASC, id ASC",
+                (*eff_scope.as_tuple(), *candidate_gops),
+            )
+            for row in p_rows:
+                by_gop.setdefault(str(row["gop_id"]), {}).setdefault(
+                    int(row["base_frame_id"]), []
+                ).append(int(row["id"]))
 
         for gop_id, base_map in by_gop.items():
             has_candidate_group = False
@@ -335,40 +409,85 @@ def run_dream_audit(
             else:
                 skipped_fold_gops.append(gop_id)
 
-    # --- Step C: Erasure-Aware sessions.summary Delta Refresh ---
+    # --- Step C: Bounded, Generation-Fenced sessions.summary Delta Refresh ---
     refreshed_session_gops: list[str] = []
     scrubbed_session_gops: list[str] = []
-    session_rows = backend.fetchall(
-        "SELECT gop_id, summary FROM sessions "
-        f"WHERE {scope_sql()} AND (status = 'active' OR (summary IS NOT NULL AND summary != '')) "
-        "ORDER BY id ASC",
-        eff_scope.as_tuple(),
-    )
-    for row in session_rows:
-        gop_id = str(row["gop_id"])
-        current_summary = str(row["summary"]) if row["summary"] is not None else None
-        units = store.reconstruct_gop_units(gop_id, scope=eff_scope)
-        has_erased = (
-            backend.fetchone(
-                "SELECT 1 FROM memory_frames "
-                f"WHERE {scope_sql()} AND gop_id = ? "
-                "AND status IN ('forgotten', 'superseded', 'tombstoned', 'expired') LIMIT 1",
-                (*eff_scope.as_tuple(), gop_id),
-            )
-            is not None
+    if eff_max_sessions > 0:
+        session_rows = backend.fetchall(
+            "SELECT s.gop_id FROM sessions s "
+            f"WHERE {scope_sql('s')} "
+            "AND ("
+            "(s.summary IS NOT NULL AND s.summary != '') "
+            "OR ("
+            "s.status = 'active' "
+            "AND EXISTS ("
+            "SELECT 1 FROM memory_frames m "
+            "WHERE m.tenant_id = s.tenant_id "
+            "AND m.principal_id = s.principal_id "
+            "AND m.namespace = s.namespace "
+            "AND m.gop_id = s.gop_id "
+            "AND m.status = 'active'"
+            ")"
+            ")"
+            ") "
+            "ORDER BY "
+            "CASE "
+            "WHEN s.summary IS NULL THEN 0 "
+            "WHEN EXISTS ("
+            "SELECT 1 FROM memory_frames m "
+            "WHERE m.tenant_id = s.tenant_id "
+            "AND m.principal_id = s.principal_id "
+            "AND m.namespace = s.namespace "
+            "AND m.gop_id = s.gop_id "
+            "AND m.status IN ('forgotten', 'superseded', 'tombstoned', 'expired', 'candidate')"
+            ") THEN 1 "
+            "ELSE 2 "
+            "END ASC, "
+            "s.id ASC LIMIT ?",
+            (*eff_scope.as_tuple(), eff_max_sessions),
         )
-        if not units:
-            if current_summary is not None:
-                update_session_summary(store.db, gop_id, None, scope=eff_scope)
-                scrubbed_session_gops.append(gop_id)
-            continue
+        for row in session_rows:
+            gop_id = str(row["gop_id"])
+            if before_summary_commit is not None:
+                before_summary_commit(gop_id)
+            with store.db.transaction():
+                lock_scope_generation(backend, eff_scope)
+                locked_row = backend.fetchone(
+                    f"SELECT summary FROM sessions WHERE {scope_sql()} AND gop_id = ?",
+                    (*eff_scope.as_tuple(), gop_id),
+                )
+                if locked_row is None:
+                    continue
+                current_summary = (
+                    str(locked_row["summary"]) if locked_row["summary"] is not None else None
+                )
+                units = store.reconstruct_gop_units(gop_id, scope=eff_scope)
+                has_erased = (
+                    backend.fetchone(
+                        "SELECT 1 FROM memory_frames "
+                        f"WHERE {scope_sql()} AND gop_id = ? "
+                        "AND status IN ('forgotten', 'superseded', 'tombstoned', 'expired') "
+                        "LIMIT 1",
+                        (*eff_scope.as_tuple(), gop_id),
+                    )
+                    is not None
+                )
+                if not units:
+                    if current_summary is not None:
+                        update_session_summary(
+                            store.db, gop_id, None, scope=eff_scope, commit=False
+                        )
+                        scrubbed_session_gops.append(gop_id)
+                    continue
 
-        new_summary = _build_session_summary_from_units(units)
-        if new_summary != current_summary:
-            update_session_summary(store.db, gop_id, new_summary, scope=eff_scope)
-            refreshed_session_gops.append(gop_id)
-            if has_erased and current_summary is not None:
-                scrubbed_session_gops.append(gop_id)
+                new_summary = _build_session_summary_from_units(units)
+                if new_summary != current_summary:
+                    update_session_summary(
+                        store.db, gop_id, new_summary, scope=eff_scope, commit=False
+                    )
+                    refreshed_session_gops.append(gop_id)
+                    if has_erased and current_summary is not None:
+                        scrubbed_session_gops.append(gop_id)
 
     return DreamAuditReport(
         scope=eff_scope,

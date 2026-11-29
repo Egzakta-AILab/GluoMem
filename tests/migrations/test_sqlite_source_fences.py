@@ -46,6 +46,17 @@ def test_sqlite_v1_upgrade_preserves_data_and_backfills_old_retractions(tmp_path
             assert db.scalar("SELECT COUNT(*) FROM source_event_turns_fts") == 0
             assert db.scalar("SELECT COUNT(*) FROM working_memory_states") == 0
             assert db.scalar("SELECT COUNT(*) FROM procedure_metadata") == 0
+            assert (
+                db.scalar(
+                    "SELECT name FROM sqlite_master WHERE type = 'index' "
+                    "AND name = 'idx_memory_jobs_one_leased_per_scope'"
+                )
+                == "idx_memory_jobs_one_leased_per_scope"
+            )
+            proc_cols = {
+                str(r["name"]) for r in db.fetchall("PRAGMA table_info(procedure_metadata)")
+            }
+            assert {"procedure_revision", "definition_hash"} <= proc_cols
             with pytest.raises(SourceRetractedError):
                 ingest_source_event(
                     event.model_copy(update={"event_id": "new-legacy"}), store=store, cfg=cfg
@@ -66,6 +77,7 @@ def test_sqlite_v2_to_v4_upgrade_adds_hardening_columns_outbox_and_phase2_tables
     # Strip v3/v4 columns & tables to simulate a genuine v2 SQLite database file.
     with sqlite3.connect(path) as conn:
         conn.execute("PRAGMA foreign_keys=OFF")
+        conn.execute("DROP INDEX IF EXISTS idx_memory_jobs_one_leased_per_scope")
         conn.execute("DROP TABLE working_memory_states")
         conn.execute("DROP TABLE procedure_metadata")
         conn.execute("DROP TABLE source_event_turns_fts")
@@ -136,7 +148,16 @@ def test_sqlite_v2_to_v4_upgrade_adds_hardening_columns_outbox_and_phase2_tables
                 "pitfalls_json",
                 "verification_status",
                 "receipts_json",
+                "procedure_revision",
+                "definition_hash",
             } <= proc_cols
+            assert (
+                db.scalar(
+                    "SELECT name FROM sqlite_master WHERE type = 'index' "
+                    "AND name = 'idx_memory_jobs_one_leased_per_scope'"
+                )
+                == "idx_memory_jobs_one_leased_per_scope"
+            )
             fts_ddl = db.scalar(
                 "SELECT sql FROM sqlite_master WHERE name = 'source_event_turns_fts'"
             )
@@ -154,6 +175,7 @@ def test_sqlite_v3_to_v4_upgrade_preserves_data_and_adds_phase2_tables(tmp_path:
 
     with sqlite3.connect(path) as conn:
         conn.execute("PRAGMA foreign_keys=OFF")
+        conn.execute("DROP INDEX IF EXISTS idx_memory_jobs_one_leased_per_scope")
         conn.execute("DROP TABLE working_memory_states")
         conn.execute("DROP TABLE procedure_metadata")
         conn.execute("PRAGMA user_version=3")
@@ -167,6 +189,17 @@ def test_sqlite_v3_to_v4_upgrade_preserves_data_and_adds_phase2_tables(tmp_path:
             assert store.get_frame(kept.id).content == "Existing v3 frame content"
             assert db.scalar("SELECT COUNT(*) FROM working_memory_states") == 0
             assert db.scalar("SELECT COUNT(*) FROM procedure_metadata") == 0
+            assert (
+                db.scalar(
+                    "SELECT name FROM sqlite_master WHERE type = 'index' "
+                    "AND name = 'idx_memory_jobs_one_leased_per_scope'"
+                )
+                == "idx_memory_jobs_one_leased_per_scope"
+            )
+            proc_cols = {
+                str(r["name"]) for r in db.fetchall("PRAGMA table_info(procedure_metadata)")
+            }
+            assert {"procedure_revision", "definition_hash"} <= proc_cols
         finally:
             db.close()
 

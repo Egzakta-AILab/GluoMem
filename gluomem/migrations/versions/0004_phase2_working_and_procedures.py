@@ -56,6 +56,8 @@ def upgrade() -> None:
         sa.Column("pitfalls_json", sa.Text(), server_default="[]", nullable=False),
         sa.Column("verification_status", sa.Text(), server_default="hypothesis", nullable=False),
         sa.Column("receipts_json", sa.Text(), server_default="[]", nullable=False),
+        sa.Column("procedure_revision", sa.Integer(), server_default="1", nullable=False),
+        sa.Column("definition_hash", sa.Text(), server_default="", nullable=False),
         sa.Column("updated_at", sa.Text(), server_default=_NOW, nullable=False),
         sa.CheckConstraint("verification_status IN ('hypothesis','supported','tested','refuted')"),
         sa.ForeignKeyConstraint(["frame_id"], ["memory_frames.id"], ondelete="CASCADE"),

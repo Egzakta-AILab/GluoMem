@@ -331,6 +331,9 @@ CREATE INDEX IF NOT EXISTS idx_memory_jobs_status_lease
     ON memory_jobs(status, lease_expires_at);
 CREATE INDEX IF NOT EXISTS idx_memory_jobs_scope
     ON memory_jobs(tenant_id, principal_id, namespace, status);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_memory_jobs_one_leased_per_scope
+    ON memory_jobs(tenant_id, principal_id, namespace)
+    WHERE status = 'leased';
 
 CREATE TABLE IF NOT EXISTS working_memory_states (
     id               INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -369,6 +372,8 @@ CREATE TABLE IF NOT EXISTS procedure_metadata (
     verification_status TEXT NOT NULL DEFAULT 'hypothesis'
         CHECK(verification_status IN ('hypothesis','supported','tested','refuted')),
     receipts_json       TEXT NOT NULL DEFAULT '[]',
+    procedure_revision  INTEGER NOT NULL DEFAULT 1,
+    definition_hash     TEXT NOT NULL DEFAULT '',
     updated_at          TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now'))
 );
 

@@ -200,6 +200,7 @@ class HybridSearch:
         since: str | None = None,
         until: str | None = None,
         scope: MemoryScope | None = None,
+        now: datetime | str | None = None,
         now_iso: str | None = None,
         kinds: Sequence[MemoryKind] | None = None,
         token_budget: int | None = None,
@@ -210,11 +211,15 @@ class HybridSearch:
         prof_name = profile or cfg.search.default_profile
         weights = cfg.scoring.profiles[prof_name].weights
 
-        now = parse_utc(now_iso) if now_iso is not None else self._clock()
+        eff_now = (
+            parse_utc(now)
+            if now is not None
+            else (parse_utc(now_iso) if now_iso is not None else self._clock())
+        )
         pool = self.candidates(
             query,
             scope=s,
-            now=now,
+            now=eff_now,
             limit=limit,
             since=since,
             until=until,
@@ -293,6 +298,7 @@ class HybridSearch:
         since: str | None = None,
         until: str | None = None,
         scope: MemoryScope | None = None,
+        now: datetime | str | None = None,
         now_iso: str | None = None,
         kinds: Sequence[MemoryKind] | None = None,
         token_budget: int | None = None,
@@ -306,6 +312,7 @@ class HybridSearch:
             since=since,
             until=until,
             scope=s,
+            now=now,
             now_iso=now_iso,
             kinds=kinds,
             token_budget=token_budget,
@@ -347,8 +354,8 @@ class HybridSearch:
         if allowed_kinds is not None and lane_fetch is None:
             fetch = max(fetch, max(1, limit) * max(4, int(cfg.search.lane_fetch_time_mult)))
         now_str = now_iso(now)
-        fts_ids = self._fts_lane(query, fetch, scope=scope, now_iso=now_str)
-        vec_ids = self._vec_lane(query, fetch, scope=scope, now_iso=now_str)
+        fts_ids = self._fts_lane(query, fetch, scope=scope, now_iso=now_str, kinds=kinds)
+        vec_ids = self._vec_lane(query, fetch, scope=scope, now_iso=now_str, kinds=kinds)
         fts_ranks = {fid: rank for rank, fid in enumerate(fts_ids)}
         vec_ranks = {fid: rank for rank, fid in enumerate(vec_ids)}
         ids = list(dict.fromkeys([*fts_ids, *vec_ids]))
@@ -462,6 +469,7 @@ class HybridSearch:
         *,
         scope: MemoryScope,
         now_iso: str | None = None,
+        kinds: Sequence[MemoryKind] | None = None,
     ) -> list[int]:
         """BM25 lane: sanitize query and run FTS MATCH (with OR and LIKE fallbacks)."""
         s = resolve_scope(scope, default=self._scope)
@@ -470,8 +478,10 @@ class HybridSearch:
             return []
         sanitized = sanitize(query)
         if not sanitized:
-            return self._fts.search_like(query, fetch, scope=s, now_iso=now_iso)
-        strict_ids = self._fts.search(sanitized, fetch, scope=s, now_iso=now_iso, match_any=False)
+            return self._fts.search_like(query, fetch, scope=s, now_iso=now_iso, kinds=kinds)
+        strict_ids = self._fts.search(
+            sanitized, fetch, scope=s, now_iso=now_iso, match_any=False, kinds=kinds
+        )
         if self._cfg.search.fts_or_fallback and not strict_ids:
             raw_tokens = sanitized.split()
             if len(raw_tokens) >= 2:
@@ -488,6 +498,7 @@ class HybridSearch:
                     scope=s,
                     now_iso=now_iso,
                     match_any=True,
+                    kinds=kinds,
                 )
                 seen = set(strict_ids)
                 for fid in relaxed_ids:
@@ -505,6 +516,7 @@ class HybridSearch:
         *,
         scope: MemoryScope,
         now_iso: str | None = None,
+        kinds: Sequence[MemoryKind] | None = None,
     ) -> list[int]:
         """Vector lane: chunk-level KNN primary, supplemented by whole-frame KNN."""
         s = resolve_scope(scope, default=self._scope)
@@ -512,7 +524,7 @@ class HybridSearch:
         if fetch <= 0:
             return []
         qvec = embed_query_text(self._embedder, query)
-        chunk_hits = self._chunks_vec.search(qvec, fetch, scope=s, now_iso=now_iso)
+        chunk_hits = self._chunks_vec.search(qvec, fetch, scope=s, now_iso=now_iso, kinds=kinds)
         ids: list[int] = []
         seen: set[int] = set()
         if chunk_hits:
@@ -528,7 +540,7 @@ class HybridSearch:
             if len(ids) >= min(fetch, 5):
                 return ids[:fetch]
 
-        frame_hits = self._frames_vec.search(qvec, fetch, scope=s, now_iso=now_iso)
+        frame_hits = self._frames_vec.search(qvec, fetch, scope=s, now_iso=now_iso, kinds=kinds)
         frame_ids = self._eligible(
             [int(fid) for fid, _dist in frame_hits], scope=s, now_iso=now_iso
         )

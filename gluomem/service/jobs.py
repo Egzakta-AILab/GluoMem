@@ -237,21 +237,42 @@ class JobQueue:
         """Atomically lease the next available job and increment its attempt token."""
         now = _resolve_now(now_iso)
         self.reclaim_expired_leases(now_iso=now)
-        lock = " FOR UPDATE SKIP LOCKED" if self._backend.dialect == "postgres" else ""
+        not_leased_scope = (
+            "NOT EXISTS ("
+            "SELECT 1 FROM memory_jobs AS active_j "
+            "WHERE active_j.tenant_id = memory_jobs.tenant_id "
+            "AND active_j.principal_id = memory_jobs.principal_id "
+            "AND active_j.namespace = memory_jobs.namespace "
+            "AND active_j.status = 'leased'"
+            ")"
+        )
+        if self._backend.dialect == "postgres":
+            # Evaluate pg_try_advisory_xact_lock after ORDER BY + FOR UPDATE SKIP LOCKED so a
+            # Seq Scan + Sort on small tables never acquires advisory locks on unselected scopes.
+            select_sql = (
+                "SELECT id FROM ("
+                "SELECT id, tenant_id, principal_id, namespace FROM memory_jobs "
+                f"WHERE status = 'queued' AND available_at <= ? AND {not_leased_scope} "
+                "ORDER BY id FOR UPDATE SKIP LOCKED"
+                ") AS cand "
+                "WHERE pg_try_advisory_xact_lock("
+                "hashtext('gluomem_scope_lease'), "
+                "hashtext(cand.tenant_id || ':' || cand.principal_id || ':' || cand.namespace)"
+                ") LIMIT 1"
+            )
+        else:
+            select_sql = (
+                "SELECT id FROM memory_jobs WHERE status = 'queued' "
+                f"AND available_at <= ? AND {not_leased_scope} "
+                "ORDER BY id LIMIT 1"
+            )
         invalid: ValueError | None = None
         job: MemoryJob | None = None
         with write_transaction(self._backend):
             row = self._backend.fetchone(
                 "UPDATE memory_jobs SET status = 'leased', worker_id = ?, "
                 "attempt_count = attempt_count + 1, lease_expires_at = ?, updated_at = ? "
-                "WHERE id = (SELECT id FROM memory_jobs WHERE status = 'queued' "
-                "AND available_at <= ? AND NOT EXISTS ("
-                "SELECT 1 FROM memory_jobs AS active_j "
-                "WHERE active_j.tenant_id = memory_jobs.tenant_id "
-                "AND active_j.principal_id = memory_jobs.principal_id "
-                "AND active_j.namespace = memory_jobs.namespace "
-                "AND active_j.status = 'leased'"
-                f") ORDER BY id LIMIT 1{lock}) AND status = 'queued' "
+                f"WHERE id = ({select_sql}) AND status = 'queued' "
                 f"RETURNING {_JOB_COLS}",
                 (worker_id, _add_seconds(now, lease_seconds), now, now),
             )

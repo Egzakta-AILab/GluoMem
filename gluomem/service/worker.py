@@ -5,12 +5,11 @@ from __future__ import annotations
 import logging
 import math
 import os
-import re
 import signal
 import socket
 import threading
 import time
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 
@@ -24,14 +23,10 @@ from gluomem.kg.graph import KnowledgeGraph
 from gluomem.llm.fake import NullExtractors
 from gluomem.llm.outputs import CognifyResult, Extractors, KGEntity, KGRelation
 from gluomem.service.jobs import (
-    _JOB_COLS,
     JobQueue,
     LeaseLostError,
     MemoryJob,
     StaleScopeGenerationError,
-    _add_seconds,
-    _resolve_now,
-    _row_to_job,
     write_transaction,
 )
 from gluomem.service.readiness import record_worker_poll
@@ -39,18 +34,14 @@ from gluomem.service.schemas import IngestEventRequest
 from gluomem.storage.db import MindDB
 from gluomem.storage.postgres_backend import PostgresBackend, PostgresConnectionPool
 from gluomem.storage.scope import scope_sql
-from gluomem.timeutil import now_utc_iso, parse_utc
+from gluomem.timeutil import now_utc_iso
 from gluomem.write.cognify import link_and_retire_resolved, resolve_cognify_result
 from gluomem.write.events import (
     PreparedSourceEvent,
-    SourceEvent,
-    _active_extractors,
-    _bind_claim_specs,
     commit_source_event,
     ingest_source_event,
     prepare_source_event,
 )
-from gluomem.write.source_binding import validate_quote_alignment
 
 if TYPE_CHECKING:
     from gluomem.storage.backend import DatabaseBackend
@@ -60,7 +51,6 @@ _LOG = logging.getLogger(__name__)
 JobHandler = Callable[[MemoryJob], None]
 
 _PAYLOAD_JOB_TYPES = frozenset({"ingest_event", "cognify_frame", "compact_gop"})
-_BURST_MID_RE = re.compile(r"^\[?b(?P<idx>\d+):(?P<orig>[^\]]*)\]?$")
 
 
 class MemoryWorker:
@@ -80,7 +70,6 @@ class MemoryWorker:
         retry_backoff_seconds: float = 5.0,
         should_pause: Callable[[], bool] | None = None,
         pool: PostgresConnectionPool | None = None,
-        coalesce_session_bursts: bool = False,
     ) -> None:
         self._db = db
         self._store = store
@@ -95,7 +84,6 @@ class MemoryWorker:
         self._retry_backoff_seconds = float(retry_backoff_seconds)
         self._should_pause = should_pause
         self._pool = pool
-        self._coalesce_session_bursts = bool(coalesce_session_bursts)
         self._handlers: dict[str, JobHandler] = {
             "ingest_event": self._handle_ingest_event,
             "cognify_frame": self._handle_cognify_frame,
@@ -163,14 +151,12 @@ class MemoryWorker:
         self,
         job: MemoryJob,
         *,
-        extra_jobs: Sequence[MemoryJob] = (),
         now_iso: str | None = None,
     ) -> Iterator[None]:
         """Renew through a pooled or dedicated connection while external computation is blocked."""
         if now_iso is not None or (self._pool is None and str(self._db.path) == ":memory:"):
             yield
             return
-        all_jobs = (job, *extra_jobs)
         stopped = threading.Event()
         failures: list[Exception] = []
         interval = min(10.0, self._lease_seconds / 3)
@@ -193,8 +179,7 @@ class MemoryWorker:
                                     verify_schema=False,
                                     owns_connection=False,
                                 )
-                                for target_job in all_jobs:
-                                    self._heartbeat_tick(hb_backend, target_job)
+                                self._heartbeat_tick(hb_backend, job)
                         else:
                             if handle is None:
                                 backend = self._db.backend
@@ -209,8 +194,7 @@ class MemoryWorker:
                                     if isinstance(backend, PostgresBackend)
                                     else MindDB(self._db.path, dim=self._db.dim)
                                 )
-                            for target_job in all_jobs:
-                                self._heartbeat_tick(handle.backend, target_job)
+                            self._heartbeat_tick(handle.backend, job)
                         consecutive_failures = 0
                         last_success = time.monotonic()
                     except LeaseLostError as exc:
@@ -522,265 +506,16 @@ class MemoryWorker:
             return None
         return self._execute_leased_job(job, now_iso=now_iso)
 
-    def _lease_burst_followers(
-        self,
-        first_job: MemoryJob,
-        *,
-        max_extra: int,
-        now_iso: str | None = None,
-    ) -> list[MemoryJob]:
-        """Lease consecutive queued ``chat_turn`` jobs in the same ``(scope, source_ref)``."""
-        if max_extra <= 0 or first_job.job_type != "ingest_event" or not first_job.payload:
-            return []
-        source_type = first_job.payload.get("source_type", "chat_turn")
-        source_ref = first_job.payload.get("source_ref")
-        if source_type != "chat_turn" or not isinstance(source_ref, str) or not source_ref:
-            return []
-        now = _resolve_now(now_iso)
-        lease_until = _add_seconds(now, self._lease_seconds)
-        followers: list[MemoryJob] = []
-        with write_transaction(self._db.backend):
-            rows = self._db.backend.fetchall(
-                f"SELECT {_JOB_COLS} FROM memory_jobs WHERE {scope_sql()} "
-                "AND status = 'queued' AND available_at <= ? AND id > ? "
-                "ORDER BY id ASC LIMIT ?",
-                (*first_job.scope.as_tuple(), now, first_job.id, max_extra),
-            )
-            candidate_ids: list[int] = []
-            for row in rows:
-                try:
-                    cand = _row_to_job(row)
-                except ValueError:
-                    break
-                if (
-                    cand.job_type != "ingest_event"
-                    or not cand.payload
-                    or cand.payload.get("source_type", "chat_turn") != "chat_turn"
-                    or cand.payload.get("source_ref") != source_ref
-                    or cand.payload.get("require_review") != first_job.payload.get("require_review")
-                    or cand.payload.get("pinned") != first_job.payload.get("pinned")
-                    or cand.payload.get("kind") != first_job.payload.get("kind")
-                    or cand.scope_generation != first_job.scope_generation
-                ):
-                    break
-                candidate_ids.append(cand.id)
-            if not candidate_ids:
-                return []
-            ph = ",".join("?" for _ in candidate_ids)
-            leased_rows = self._db.backend.fetchall(
-                f"UPDATE memory_jobs SET status = 'leased', worker_id = ?, "
-                "attempt_count = attempt_count + 1, lease_expires_at = ?, updated_at = ? "
-                f"WHERE id IN ({ph}) AND status = 'queued' RETURNING {_JOB_COLS}",
-                (self._worker_id, lease_until, now, *candidate_ids),
-            )
-            followers = sorted((_row_to_job(r) for r in leased_rows), key=lambda j: j.id)
-        return followers
-
-    def _prepare_coalesced_burst(
-        self,
-        burst_jobs: list[MemoryJob],
-        *,
-        now_iso: str | None = None,
-    ) -> list[PreparedSourceEvent]:
-        events: list[SourceEvent] = [
-            IngestEventRequest.model_validate({**j.payload}).to_source_event(j.scope)
-            for j in burst_jobs
-        ]
-
-        def _renew_burst() -> None:
-            for burst_job in burst_jobs:
-                self._renew(burst_job, now_iso=now_iso)
-
-        active_ext = _active_extractors(self._extractors)
-        if active_ext is None:
-            return [
-                prepare_source_event(
-                    ev,
-                    store=self._store,
-                    kg=self._kg,
-                    cfg=self._cfg,
-                    extractors=None,
-                    on_progress=_renew_burst,
-                )
-                for ev in events
-            ]
-
-        lines: list[str] = []
-        event_texts: list[str] = []
-        ref_iso: str | None = None
-        for idx, ev in enumerate(events):
-            if ev.event_time or ev.created_at:
-                ref_iso = ev.event_time or ev.created_at
-            ev_lines: list[str] = []
-            if ev.messages:
-                for msg in ev.messages:
-                    if msg.role not in ("user", "assistant", "system", "tool"):
-                        continue
-                    raw = msg.content.strip()
-                    if not raw:
-                        continue
-                    lines.append(f"[b{idx}:{msg.message_id}] {msg.role}: {raw}")
-                    ev_lines.append(raw)
-            elif ev.content and ev.content.strip():
-                raw = ev.content.strip()
-                lines.append(f"[b{idx}:content] user: {raw}")
-                ev_lines.append(raw)
-            event_texts.append("\n".join(ev_lines))
-
-        specs_by_idx: list[list[Any]] = [[] for _ in events]
-        if lines:
-            for j in burst_jobs:
-                self._renew(j, now_iso=now_iso)
-            ref_dt = None
-            if ref_iso:
-                try:
-                    ref_dt = parse_utc(ref_iso)
-                except ValueError:
-                    ref_dt = None
-            raw_specs = active_ext.extract_event_claims("\n".join(lines), reference_date=ref_dt)
-            for spec in raw_specs:
-                target_idx: int | None = None
-                orig_mid = spec.message_id
-                if isinstance(orig_mid, str):
-                    m = _BURST_MID_RE.match(orig_mid.strip())
-                    if m is not None:
-                        cand_idx = int(m.group("idx"))
-                        if 0 <= cand_idx < len(events):
-                            target_idx = cand_idx
-                            raw_orig = m.group("orig")
-                            orig_mid = (
-                                None
-                                if raw_orig == "content" and not events[cand_idx].messages
-                                else raw_orig
-                            )
-                if target_idx is None and spec.verbatim_span.strip():
-                    span = spec.verbatim_span.strip()
-                    matched = [
-                        i
-                        for i, text in enumerate(event_texts)
-                        if text and validate_quote_alignment(text, span)
-                    ]
-                    if len(matched) == 1:
-                        target_idx = matched[0]
-                if target_idx is None:
-                    target_idx = len(events) - 1
-                specs_by_idx[target_idx].append(spec.model_copy(update={"message_id": orig_mid}))
-
-        prepared_list: list[PreparedSourceEvent] = []
-        for ev, ev_specs in zip(events, specs_by_idx, strict=True):
-            bound_claims = _bind_claim_specs(ev, ev_specs)
-            prepared_list.append(
-                prepare_source_event(
-                    ev,
-                    store=self._store,
-                    kg=self._kg,
-                    cfg=self._cfg,
-                    extractors=active_ext,
-                    on_progress=_renew_burst,
-                    pre_extracted_claims=bound_claims,
-                )
-            )
-        return prepared_list
-
-    def run_coalesced_burst(
-        self, *, max_burst: int = 8, now_iso: str | None = None
-    ) -> list[MemoryJob]:
-        """Lease consecutive ``chat_turn`` jobs for one ``(scope, source_ref)`` as one burst."""
-        if self._db.meta_get("operations.restore_state") not in (None, "reconciled"):
-            raise RuntimeError("restore reconciliation required before processing")
-        if self._should_pause is not None and self._should_pause():
-            return []
-        try:
-            first_job = self._queue.lease_next(
-                self._worker_id, lease_seconds=self._lease_seconds, now_iso=now_iso
-            )
-        except ValueError:
-            _LOG.exception(
-                "Invalid job payload dead-lettered",
-                extra={"event": "job_invalid_payload", "worker_id": self._worker_id},
-            )
-            return []
-        record_worker_poll(self._db.backend, now_iso=now_iso)
-        if first_job is None:
-            return []
-
-        handler = self._handlers.get(first_job.job_type)
-        if max_burst <= 1 or handler != self._handle_ingest_event:
-            res = self._execute_leased_job(first_job, now_iso=now_iso)
-            return [res] if res is not None else []
-
-        followers = self._lease_burst_followers(first_job, max_extra=max_burst - 1, now_iso=now_iso)
-        if not followers:
-            res = self._execute_leased_job(first_job, now_iso=now_iso)
-            return [res] if res is not None else []
-
-        burst_jobs = [first_job, *followers]
-        try:
-            try:
-                with self._lease_heartbeat(first_job, extra_jobs=followers, now_iso=now_iso):
-                    prepared_list = self._prepare_coalesced_burst(burst_jobs, now_iso=now_iso)
-                self._before_write(first_job)
-                completed_jobs: list[MemoryJob] = []
-                with write_transaction(self._db.backend):
-                    self._assert_not_fenced(first_job)
-                    for job, prepared in zip(burst_jobs, prepared_list, strict=True):
-                        self._queue.renew_lease(
-                            job.id,
-                            self._worker_id,
-                            attempt_count=job.attempt_count,
-                            lease_seconds=self._lease_seconds,
-                            now_iso=now_iso,
-                        )
-                        commit_source_event(prepared, store=self._store, kg=self._kg)
-                        completed_jobs.append(
-                            self._queue.complete(
-                                job.id,
-                                worker_id=self._worker_id,
-                                attempt_count=job.attempt_count,
-                                now_iso=now_iso,
-                            )
-                        )
-                return completed_jobs
-            except StaleScopeGenerationError as exc:
-                return [
-                    self._queue.requeue_stale(j, exc.current_generation, now_iso=now_iso)
-                    for j in burst_jobs
-                ]
-            except LeaseLostError:
-                raise
-            except Exception as exc:
-                return [
-                    self._queue.fail(
-                        j.id,
-                        f"{type(exc).__name__}: {exc}",
-                        worker_id=self._worker_id,
-                        attempt_count=j.attempt_count,
-                        retry_backoff_seconds=self._retry_backoff_seconds,
-                        now_iso=now_iso,
-                    )
-                    for j in burst_jobs
-                ]
-        except LeaseLostError:
-            return []
-
     def run_until_empty(
         self, *, max_jobs: int = 100, now_iso: str | None = None
     ) -> list[MemoryJob]:
         """Run jobs sequentially until no eligible queued jobs remain or ``max_jobs`` is reached."""
         processed: list[MemoryJob] = []
         while len(processed) < max_jobs:
-            if self._coalesce_session_bursts:
-                batch = self.run_coalesced_burst(
-                    max_burst=max_jobs - len(processed), now_iso=now_iso
-                )
-                if not batch:
-                    break
-                processed.extend(batch)
-            else:
-                res = self.run_once(now_iso=now_iso)
-                if res is None:
-                    break
-                processed.append(res)
+            res = self.run_once(now_iso=now_iso)
+            if res is None:
+                break
+            processed.append(res)
         return processed
 
     def run_forever(self, *, poll_interval: float = 1.0, max_iterations: int | None = None) -> int:
