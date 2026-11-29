@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from gluomem.config.app_config import load_config
+from gluomem.config.app_config import ChunkingConfig, load_config
 from gluomem.embedding.providers import MockEmbedder
 from gluomem.frames.content_hash import content_hash
 from gluomem.frames.sessions import get_or_create_session
@@ -151,7 +151,12 @@ def test_embed_failure_leaves_nothing_and_retry_succeeds(
 ) -> None:
     db = MindDB(tmp_path / "test.mind", dim=384)
     emb = FlakyEmbedder(384)
-    store = FrameStore(db, embedder=emb)
+    chunking = (
+        ChunkingConfig(min_chunk_chars=8, max_chars=10, overlap_chars=2)
+        if failure == "fail_batch"
+        else None
+    )
+    store = FrameStore(db, embedder=emb, chunking=chunking)
     base = store.create_i_frame("gop-1", "base alpha")
 
     def write():

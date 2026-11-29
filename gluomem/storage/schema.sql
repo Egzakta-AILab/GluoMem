@@ -59,6 +59,7 @@ CREATE TABLE IF NOT EXISTS memory_frames (
     confidence       REAL NOT NULL DEFAULT 1.0,
     superseded_by    INTEGER REFERENCES memory_frames(id),
     supersedes       INTEGER REFERENCES memory_frames(id),
+    conflicts_with   INTEGER REFERENCES memory_frames(id) ON DELETE SET NULL,
     expires_at       TEXT,
     pinned           INTEGER NOT NULL DEFAULT 0,
     verified_by_user INTEGER NOT NULL DEFAULT 0,
@@ -209,6 +210,38 @@ CREATE TABLE IF NOT EXISTS source_events (
 CREATE INDEX IF NOT EXISTS idx_source_events_scope_ref
     ON source_events(tenant_id, principal_id, namespace, source_ref);
 
+CREATE TABLE IF NOT EXISTS source_event_turns (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    tenant_id       TEXT NOT NULL DEFAULT 'local',
+    principal_id    TEXT NOT NULL DEFAULT 'default',
+    namespace       TEXT NOT NULL DEFAULT 'personal',
+    source_event_id INTEGER NOT NULL REFERENCES source_events(id) ON DELETE CASCADE,
+    event_id        TEXT NOT NULL,
+    revision        INTEGER NOT NULL DEFAULT 1,
+    source_ref      TEXT NOT NULL,
+    turn_index      INTEGER NOT NULL DEFAULT 0,
+    message_id      TEXT,
+    role            TEXT NOT NULL DEFAULT 'user',
+    content         TEXT NOT NULL,
+    folded_content  TEXT NOT NULL DEFAULT '',
+    observed_at     TEXT,
+    consolidated    INTEGER NOT NULL DEFAULT 0,
+    created_at      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now')),
+    UNIQUE(source_event_id, turn_index)
+);
+
+CREATE INDEX IF NOT EXISTS idx_event_turns_scope_status
+    ON source_event_turns(tenant_id, principal_id, namespace, consolidated);
+CREATE INDEX IF NOT EXISTS idx_event_turns_scope_ref
+    ON source_event_turns(tenant_id, principal_id, namespace, source_ref);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS source_event_turns_fts USING fts5(
+    content,
+    folded_content,
+    content_rowid='id',
+    tokenize='porter unicode61'
+);
+
 CREATE TABLE IF NOT EXISTS memory_provenance (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     tenant_id       TEXT NOT NULL DEFAULT 'local',
@@ -220,6 +253,9 @@ CREATE TABLE IF NOT EXISTS memory_provenance (
     source_ref      TEXT NOT NULL,
     message_id      TEXT,
     verbatim_span   TEXT,
+    message_role    TEXT,
+    observed_at     TEXT,
+    span_verified   INTEGER NOT NULL DEFAULT 0,
     created_at      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now'))
 );
 
@@ -276,6 +312,7 @@ CREATE TABLE IF NOT EXISTS memory_jobs (
     job_type          TEXT NOT NULL DEFAULT 'ingest_event',
     dedup_key         TEXT NOT NULL,
     payload           TEXT NOT NULL DEFAULT '{}',
+    payload_hash      TEXT NOT NULL DEFAULT '',
     status            TEXT NOT NULL DEFAULT 'queued'
         CHECK(status IN ('queued','leased','succeeded','dead_letter')),
     attempt_count     INTEGER NOT NULL DEFAULT 0,
@@ -294,3 +331,46 @@ CREATE INDEX IF NOT EXISTS idx_memory_jobs_status_lease
     ON memory_jobs(status, lease_expires_at);
 CREATE INDEX IF NOT EXISTS idx_memory_jobs_scope
     ON memory_jobs(tenant_id, principal_id, namespace, status);
+
+CREATE TABLE IF NOT EXISTS working_memory_states (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    tenant_id        TEXT NOT NULL DEFAULT 'local',
+    principal_id     TEXT NOT NULL DEFAULT 'default',
+    namespace        TEXT NOT NULL DEFAULT 'personal',
+    session_key      TEXT NOT NULL DEFAULT 'default',
+    project_id       TEXT,
+    status           TEXT NOT NULL DEFAULT 'active'
+        CHECK(status IN ('active','archived')),
+    goal             TEXT NOT NULL DEFAULT '',
+    plan_markdown    TEXT NOT NULL DEFAULT '',
+    constraints_json TEXT NOT NULL DEFAULT '[]',
+    todos_json       TEXT NOT NULL DEFAULT '[]',
+    blockers_json    TEXT NOT NULL DEFAULT '[]',
+    handoff_notes    TEXT NOT NULL DEFAULT '',
+    compaction_count INTEGER NOT NULL DEFAULT 0,
+    created_at       TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now')),
+    updated_at       TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now')),
+    UNIQUE(tenant_id, principal_id, namespace, session_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_working_memory_scope_status
+    ON working_memory_states(tenant_id, principal_id, namespace, status);
+
+CREATE TABLE IF NOT EXISTS procedure_metadata (
+    frame_id            INTEGER PRIMARY KEY REFERENCES memory_frames(id) ON DELETE CASCADE,
+    tenant_id           TEXT NOT NULL DEFAULT 'local',
+    principal_id        TEXT NOT NULL DEFAULT 'default',
+    namespace           TEXT NOT NULL DEFAULT 'personal',
+    name                TEXT NOT NULL,
+    trigger_condition   TEXT NOT NULL DEFAULT '',
+    environment_json    TEXT NOT NULL DEFAULT '{}',
+    steps_json          TEXT NOT NULL DEFAULT '[]',
+    pitfalls_json       TEXT NOT NULL DEFAULT '[]',
+    verification_status TEXT NOT NULL DEFAULT 'hypothesis'
+        CHECK(verification_status IN ('hypothesis','supported','tested','refuted')),
+    receipts_json       TEXT NOT NULL DEFAULT '[]',
+    updated_at          TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_procedure_meta_scope_status
+    ON procedure_metadata(tenant_id, principal_id, namespace, verification_status);

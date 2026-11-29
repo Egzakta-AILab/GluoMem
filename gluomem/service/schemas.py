@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from gluomem.client.models import MemoryKind, SourceType
+from gluomem.client.models import MemoryKind, SourceType, WorkingStatus
 from gluomem.storage.scope import MemoryScope
 from gluomem.timeutil import parse_utc
 from gluomem.write.events import SourceEvent, SourceEventMessage
@@ -38,6 +38,7 @@ class IngestEventRequest(_Req):
     event_time: str | None = Field(default=None, max_length=64)
     created_at: str | None = Field(default=None, max_length=64)
     force_reassert: bool = False
+    conflicts_with: int | None = Field(default=None, ge=1)
     async_mode: bool | None = None
 
     @field_validator("event_time", "created_at")
@@ -87,6 +88,8 @@ class RecallRequest(_Req):
     since: str | None = Field(default=None, max_length=64)
     until: str | None = Field(default=None, max_length=64)
     now_iso: str | None = Field(default=None, max_length=64)
+    kinds: list[MemoryKind] | None = Field(default=None, max_length=16)
+    token_budget: int | None = Field(default=None, ge=1, le=200_000)
 
     @field_validator("since", "until", "now_iso")
     @classmethod
@@ -94,6 +97,13 @@ class RecallRequest(_Req):
         if value is not None:
             parse_utc(value)
         return value
+
+
+class OutboxSearchRequest(_Req):
+    query: str = Field(min_length=1, max_length=4096)
+    limit: int = Field(default=10, ge=1, le=100)
+    unconsolidated_only: bool = True
+    source_ref: str | None = Field(default=None, max_length=1024)
 
 
 class ReviewRequest(_Req):
@@ -120,3 +130,83 @@ class SweepExpiredRequest(_Req):
         if value is not None:
             parse_utc(value)
         return value
+
+
+class CompileContextRequest(_Req):
+    session_key: str | None = Field(default=None, min_length=1, max_length=256)
+    project_id: str | None = Field(default=None, min_length=1, max_length=256)
+    l0_token_budget: int = Field(default=1200, ge=1, le=200_000)
+    l1_token_budget: int = Field(default=1500, ge=1, le=200_000)
+    l1_max_lines: int = Field(default=200, ge=0, le=2000)
+
+
+class ExpandSourceRequest(_Req):
+    frame_id: int | None = Field(default=None, ge=1)
+    gop_id: str | None = Field(default=None, min_length=1, max_length=256)
+    source_ref: str | None = Field(default=None, min_length=1, max_length=1024)
+    token_budget: int = Field(default=2000, ge=1, le=200_000)
+
+    @model_validator(mode="after")
+    def require_target(self) -> ExpandSourceRequest:
+        if self.frame_id is None and self.gop_id is None and self.source_ref is None:
+            raise ValueError("Provide at least one of frame_id, gop_id, or source_ref")
+        return self
+
+
+class UpsertWorkingMemoryRequest(_Req):
+    project_id: str | None = Field(default=None, max_length=256)
+    status: WorkingStatus | None = None
+    goal: str | None = Field(default=None, max_length=10_000)
+    plan_markdown: str | None = Field(default=None, max_length=100_000)
+    constraints: list[str] | None = Field(default=None, max_length=200)
+    add_constraints: list[str] = Field(default_factory=list, max_length=200)
+    todos: list[dict[str, Any]] | None = Field(default=None, max_length=500)
+    blockers: list[str] | None = Field(default=None, max_length=200)
+    handoff_notes: str | None = Field(default=None, max_length=50_000)
+
+
+class ArchiveWorkingMemoryRequest(_Req):
+    create_episodic_summary: bool = True
+    handoff_notes: str | None = Field(default=None, max_length=50_000)
+
+
+class PreCompactRequest(_Req):
+    transcript_tail: str | None = Field(default=None, max_length=100_000)
+
+
+class PostCompactRequest(_Req):
+    token_budget: int = Field(default=2400, ge=1, le=200_000)
+
+
+class RecordProcedureRequest(_Req):
+    name: str = Field(min_length=1, max_length=256)
+    content: str = Field(min_length=1, max_length=100_000)
+    trigger_condition: str = Field(default="", max_length=4096)
+    steps: list[str] = Field(default_factory=list, max_length=200)
+    pitfalls: list[str] = Field(default_factory=list, max_length=200)
+    environment: dict[str, Any] = Field(default_factory=dict)
+    verified_by_user: bool = False
+    gop_id: str | None = Field(default=None, min_length=1, max_length=256)
+
+
+class RecordProcedureExecutionRequest(_Req):
+    action: str = Field(default="", max_length=4096)
+    expected: str = Field(default="", max_length=4096)
+    actual: str = Field(default="", max_length=10_000)
+    passed: bool
+    environment: dict[str, Any] = Field(default_factory=dict)
+    observed_at: str | None = Field(default=None, max_length=64)
+
+    @field_validator("observed_at")
+    @classmethod
+    def valid_time(cls, value: str | None) -> str | None:
+        if value is not None:
+            parse_utc(value)
+        return value
+
+
+class DreamAuditRequest(_Req):
+    max_frames: int = Field(default=50, ge=0, le=5000)
+    fold_p_frames: bool = True
+    dedup_key: str | None = Field(default=None, min_length=1, max_length=256)
+    async_mode: bool = False

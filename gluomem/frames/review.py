@@ -48,6 +48,7 @@ def review_memory(
     scope: MemoryScope | None = None,
 ) -> Frame:
     """Accept, edit or scrub a candidate memory."""
+    # Circular dependency: lifecycle.py imports list_review_queue from review.py at top level.
     from gluomem.frames.lifecycle import _scrub_frames
 
     scope = resolve_scope(scope, default=store.scope)
@@ -102,6 +103,18 @@ def review_memory(
             )
             assert prepared is not None
             store._write_index(frame.id, prepared)
+            if frame.conflicts_with is not None:
+                try:
+                    target: Frame | None = store.get_frame(frame.conflicts_with, scope=scope)
+                except KeyError:
+                    target = None
+                if target is not None and target.id != frame.id and target.status == "active":
+                    store._record_lineage(frame.id, target, target.content_hash, "supersede")
+                    _scrub_frames(store, [target], scope=scope, status="superseded")
+                    store._update(target.id, scope, superseded_by=frame.id)
+                    store._update(frame.id, scope, supersedes=target.id, conflicts_with=None)
+                else:
+                    store._update(frame.id, scope, conflicts_with=None)
         bump_scope_generation(store._backend, scope)
     return store.get_frame(frame.id, scope=scope)
 

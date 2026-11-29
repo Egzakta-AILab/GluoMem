@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from gluomem.config.app_config import AppConfig
+from gluomem.config.app_config import AppConfig, ChunkingConfig
 from gluomem.embedding.providers import MockEmbedder
 from gluomem.frames.content_hash import content_hash
 from gluomem.frames.store import FrameStore
@@ -119,8 +119,13 @@ def test_compaction_trust_and_scope_compatibility(
 def test_compaction_embed_failure_changes_nothing(tmp_path: Path, failure: str) -> None:
     db = MindDB(tmp_path / "test.mind", dim=384)
     emb = FlakyEmbedder(dim=384)
-    store = FrameStore(db, embedder=emb)
-    cfg = AppConfig()
+    chunking = (
+        ChunkingConfig(min_chunk_chars=8, max_chars=10, overlap_chars=2)
+        if failure == "fail_batch"
+        else None
+    )
+    store = FrameStore(db, embedder=emb, chunking=chunking)
+    cfg = AppConfig(chunking=chunking) if chunking is not None else AppConfig()
     i = store.create_i_frame("gop-1", "base fact")
     for k in range(11):
         store.create_p_frame("gop-1", f"delta body {k}", base_id=i.id)

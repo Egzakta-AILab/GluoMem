@@ -68,8 +68,16 @@ class ContradictionCheck(dspy.Signature):
 
 class EventClaimExtraction(dspy.Signature):
     """Extract atomic, self-contained memory claims from a source event; classify
-    each claim's kind, resolve relative dates against reference_date, attach the
-    supporting verbatim quote, and extract typed entities and relations."""
+    each claim's kind, attach the supporting verbatim quote, and extract typed
+    entities and relations. Preserve temporal qualifiers (e.g. 'a week before
+    Black Friday'), conditions/scope (e.g. 'for this two-week trial'), negations,
+    and entity provenance in self-contained claim text; set event_date ONLY when
+    an explicit or resolvable calendar date is grounded in the text (otherwise
+    null). Use assistant messages to resolve elliptical user replies (e.g. 'Yes,
+    option B', attributing user confirmations to the user message_id) and extract
+    concrete assistant-originated recommendations/plans as attributed claims
+    ('The assistant recommended ...' with the assistant message_id), ignoring
+    assistant pleasantries/acknowledgments ('Got it!', 'Noted.')."""
 
     source_text: str = dspy.InputField()
     reference_date: str = dspy.InputField()
@@ -77,8 +85,11 @@ class EventClaimExtraction(dspy.Signature):
 
 
 class ClaimConsolidation(dspy.Signature):
-    """Decide whether a new claim is new (ADD), already stored (NOOP), updates/replaces
-    an existing stored candidate (SUPERSEDE), or requires review (CANDIDATE)."""
+    """Decide whether a new claim is genuinely new (ADD), already captured by
+    target_frame_id (NOOP), adds a compatible elaboration or delta on an existing
+    target_frame_id without invalidating it (REFINE), replaces/corrects an
+    outdated or contradicted target_frame_id (SUPERSEDE), or requires review
+    (CANDIDATE). SUPERSEDE and REFINE require a non-null target_frame_id."""
 
     new_claim: str = dspy.InputField()
     candidates: list[StoredCandidate] = dspy.InputField()

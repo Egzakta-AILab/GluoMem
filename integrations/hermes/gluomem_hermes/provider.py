@@ -67,6 +67,23 @@ class _RecallJob(TypedDict):
     count: int
 
 
+def _truncate_utf8_word_boundary(text: str, max_bytes: int) -> str:
+    """Truncate ``text`` cleanly to at most ``max_bytes`` UTF-8 bytes without mid-word splits."""
+    if max_bytes <= 0 or not text:
+        return ""
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    prefix = encoded[:max_bytes].decode("utf-8", errors="ignore")
+    if not prefix:
+        return ""
+    if len(prefix) < len(text) and not text[len(prefix)].isspace() and " " in prefix:
+        word_cut = prefix.rsplit(" ", 1)[0].rstrip()
+        if word_cut:
+            return word_cut
+    return prefix.rstrip()
+
+
 def _digest(value):
     return hashlib.sha256(str(value).encode("utf-8")).hexdigest()
 
@@ -166,7 +183,14 @@ def _validate_config(values):
     capture = values.get("automatic_capture", False)
     if not isinstance(capture, bool):
         raise ValueError("automatic_capture must be boolean")
-    config: dict[str, Any] = {"endpoint": endpoint, "automatic_capture": capture}
+    auto_approve = values.get("auto_approve_turns", False)
+    if not isinstance(auto_approve, bool):
+        raise ValueError("auto_approve_turns must be boolean")
+    config: dict[str, Any] = {
+        "endpoint": endpoint,
+        "automatic_capture": capture,
+        "auto_approve_turns": auto_approve,
+    }
     for key, default, maximum in (
         ("outbox_max_events", 1000, 100_000),
         ("outbox_max_bytes", 16_777_216, 1_073_741_824),
@@ -224,6 +248,15 @@ class GluoMemProvider(MemoryProvider):
                 "type": "boolean",
                 "default": False,
             },
+            {
+                "key": "auto_approve_turns",
+                "description": (
+                    "Opt in to mark automatically captured human user turns active "
+                    "immediately (require_review=False)"
+                ),
+                "type": "boolean",
+                "default": False,
+            },
         ]
 
     def save_config(self, values, hermes_home: str | Path):
@@ -233,9 +266,9 @@ class GluoMemProvider(MemoryProvider):
         home.mkdir(parents=True, exist_ok=True)
         config = _validate_config(values)
         # Keep legacy setup output stable; omitted limits use validated defaults.
-        for key in ("outbox_max_events", "outbox_max_bytes"):
+        for key in ("outbox_max_events", "outbox_max_bytes", "auto_approve_turns"):
             if key not in values:
-                config.pop(key)
+                config.pop(key, None)
         atomic_json_write(home / "gluomem.json", config, mode=0o600)
 
     def get_status_config(self, provider_config=None):
@@ -344,6 +377,7 @@ class GluoMemProvider(MemoryProvider):
         scope = self._scope(user_id)
         session = session_id or self._session_id
         eid = event_id or "hermes:" + uuid.uuid4().hex
+        require_review = not (automatic and self._auto_approve_turns_enabled())
         payload = {
             "event_id": eid,
             "revision": 1,
@@ -355,7 +389,7 @@ class GluoMemProvider(MemoryProvider):
             "content": content,
             "kind": None if automatic else "fact",
             "confidence": 0.7,
-            "require_review": True,
+            "require_review": require_review,
             "pinned": False,
             "force_reassert": False,
             "async_mode": True,
@@ -467,6 +501,16 @@ class GluoMemProvider(MemoryProvider):
         except (ValueError, OSError):
             return False  # Missing/invalid live settings must fail closed.
 
+    def _auto_approve_turns_enabled(self):
+        from utils import read_json_or_empty
+
+        try:
+            return _validate_config(read_json_or_empty(self._home / "gluomem.json"))[
+                "auto_approve_turns"
+            ]
+        except (ValueError, OSError):
+            return False  # Missing/invalid live settings must fail closed.
+
     def status(self):
         from utils import read_json_or_empty
 
@@ -538,24 +582,40 @@ class GluoMemProvider(MemoryProvider):
                     remaining = 1500 - len(header.encode("utf-8"))
                     for hit in response.get("hits", [])[:10]:
                         frame = hit.get("frame", {})
+                        frame_scope = (
+                            frame.get("scope") if isinstance(frame.get("scope"), dict) else {}
+                        )
                         if any(
-                            field in frame and frame[field] != value
+                            (field in frame_scope and frame_scope[field] != value)
+                            or (field in frame and frame[field] != value)
                             for field, value in scope.items()
                         ):
                             continue
                         content = frame.get("content")
                         if not isinstance(content, str) or not content:
                             continue
-                        line = (
-                            ("- " + content.replace("\n", " ") + "\n")
-                            .encode("utf-8")[:remaining]
-                            .decode("utf-8", errors="ignore")
-                        )
-                        if not line.strip("- \n"):
+                        clean = " ".join(content.split())
+                        if not clean:
+                            continue
+                        full_line = f"- {clean}\n"
+                        full_bytes = len(full_line.encode("utf-8"))
+                        if full_bytes <= remaining:
+                            parts.append(full_line)
+                            remaining -= full_bytes
+                            if remaining < 8:
+                                break
+                        elif not parts:
+                            budget = remaining - len(b"- ...\n")
+                            if budget <= 0:
+                                break
+                            truncated = _truncate_utf8_word_boundary(clean, budget)
+                            if not truncated:
+                                break
+                            line = f"- {truncated}...\n"
+                            parts.append(line)
+                            remaining -= len(line.encode("utf-8"))
                             break
-                        parts.append(line)
-                        remaining -= len(line.encode("utf-8"))
-                        if remaining < 8:
+                        else:
                             break
                     job["text"] = header + "".join(parts) if parts else ""
                     job["count"] = len(parts)

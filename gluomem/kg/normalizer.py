@@ -7,7 +7,13 @@ from functools import lru_cache
 
 from gluomem.config.app_config import KgConfig
 
-__all__ = ["alias_map", "expand_aliases", "normalize", "predicate_family"]
+__all__ = [
+    "alias_map",
+    "expand_aliases",
+    "is_functional_predicate",
+    "normalize",
+    "predicate_family",
+]
 
 
 def alias_map(kg_cfg: KgConfig) -> dict[str, str]:
@@ -64,3 +70,28 @@ def _family_map(
         for member in group:
             mapping[member.strip().upper()] = group
     return mapping
+
+
+def _norm_predicate(predicate: str) -> str:
+    return "_".join(predicate.strip().lower().replace("-", "_").split())
+
+
+def is_functional_predicate(relation_type: str, kg_cfg: KgConfig | None) -> bool:
+    """Return True when ``relation_type`` is single-valued (functional) under ``kg_cfg``.
+
+    When ``kg_cfg`` is ``None``, preserves legacy all-functional behavior.
+    Explicit ``multi_valued_predicates`` always take precedence; otherwise any
+    predicate whose normalized name (or any member of its ``predicate_families``
+    group) appears in ``functional_predicates`` is treated as functional.
+    """
+    if kg_cfg is None:
+        return True
+    key = _norm_predicate(relation_type)
+    if not key:
+        return False
+    multi_set = {_norm_predicate(p) for p in kg_cfg.multi_valued_predicates}
+    if key in multi_set:
+        return False
+    func_set = {_norm_predicate(p) for p in kg_cfg.functional_predicates}
+    family_keys = {_norm_predicate(member) for member in predicate_family(relation_type, kg_cfg)}
+    return bool(family_keys & func_set)

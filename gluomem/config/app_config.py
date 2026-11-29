@@ -231,6 +231,8 @@ class SearchConfig(BaseModel):
     rrf_k: int = Field(default=60, gt=0)
     lane_fetch_mult: int = 2
     lane_fetch_time_mult: int = 10
+    fts_or_fallback: bool = True
+    kg_bridge_expansion: bool = True
     rerank: RerankConfig = Field(default_factory=RerankConfig)
     abstain: AbstainConfig = Field(default_factory=AbstainConfig)
     default_profile: str = "balanced"
@@ -282,6 +284,59 @@ class ScoringConfig(BaseModel):
     profiles: dict[str, ScoringProfile] = Field(default_factory=_default_scoring_profiles)
 
 
+_DEFAULT_FUNCTIONAL_PREDICATES: tuple[str, ...] = (
+    "lives_in",
+    "located_in",
+    "resides_in",
+    "moved_to",
+    "works_at",
+    "employed_by",
+    "current_role",
+    "role",
+    "title",
+    "status",
+    "capital_of",
+    "capital",
+    "headquartered_in",
+    "married_to",
+    "spouse",
+    "born_in",
+    "birth_date",
+    "primary_db",
+    "uses_db",
+    "port",
+    "assigned_to",
+    "reports_to",
+    "current_city",
+    "home_city",
+    "mayor_of",
+    "ceo_of",
+    "version",
+)
+
+_DEFAULT_MULTI_VALUED_PREDICATES: tuple[str, ...] = (
+    "speaks",
+    "speaks_language",
+    "knows",
+    "has_skill",
+    "uses",
+    "uses_tool",
+    "owns",
+    "has_heirloom",
+    "member_of",
+    "attended",
+    "visited",
+    "recommended",
+    "likes",
+    "prefers",
+    "authored",
+    "analyzes",
+    "includes",
+    "contains",
+    "related_to",
+)
+
+
 class KgConfig(BaseModel):
     seed_min_len: int = 2
     bfs_symmetric: bool = True
@@ -319,6 +374,13 @@ class KgConfig(BaseModel):
     retype_to: str = "other"
     entity_type_prompt_enum: bool = False
     predicate_families: list[list[str]] = Field(default_factory=list)
+    retire_mode: Literal["functional_only", "all"] = "functional_only"
+    functional_predicates: list[str] = Field(
+        default_factory=lambda: list(_DEFAULT_FUNCTIONAL_PREDICATES)
+    )
+    multi_valued_predicates: list[str] = Field(
+        default_factory=lambda: list(_DEFAULT_MULTI_VALUED_PREDICATES)
+    )
 
     @model_validator(mode="after")
     def _check_entity_type_mode(self) -> KgConfig:
@@ -535,6 +597,7 @@ class DspyTaskConfig(BaseModel):
     module: str
     temperature: float | None = None
     max_tokens: int | None = None
+    timeout_seconds: Annotated[float, Field(strict=False, gt=0, allow_inf_nan=False)] | None = None
     refine: dict[str, Any] | None = None
 
 
@@ -607,6 +670,7 @@ class DspyConfig(BaseModel):
     schema_mode: Literal["auto", "required"] = "auto"
     schema_strict: bool = False
     validation_retries: Literal[0, 1] = 0
+    timeout_seconds: Annotated[float, Field(strict=False, gt=0, allow_inf_nan=False)] | None = 120.0
     retry: DspyRetryConfig = Field(default_factory=DspyRetryConfig)
     output_field_limits: dict[str, dict[str, Annotated[int, Field(strict=True, gt=0)]]] = Field(
         default_factory=dict,
@@ -657,12 +721,18 @@ class _PydanticDefaultsSource(PydanticBaseSettingsSource):
         return dict(self._data)
 
 
+class LifecycleConfig(BaseModel):
+    episode_ttl_days: int = Field(default=90, ge=1)
+    review_threshold: float = Field(default=0.75, ge=0.0, le=1.0)
+
+
 _PYDANTIC_DEFAULTS: dict[str, Any] = {
     "models": {k: v.model_dump() for k, v in _default_models().items()},
     "storage": StorageConfig().model_dump(),
     "embedding": EmbeddingConfig().model_dump(),
     "components": ComponentsConfig().model_dump(),
     "chunking": ChunkingConfig().model_dump(),
+    "lifecycle": LifecycleConfig().model_dump(),
     "search": SearchConfig().model_dump(),
     "scoring": ScoringConfig().model_dump(),
     "kg": KgConfig().model_dump(),
@@ -671,11 +741,6 @@ _PYDANTIC_DEFAULTS: dict[str, Any] = {
     # Materialize optional defaults for deep overrides, without supplying model.
     "dspy": DspyConfig.model_construct().model_dump(),
 }
-
-
-class LifecycleConfig(BaseModel):
-    episode_ttl_days: int = Field(default=90, ge=1)
-    review_threshold: float = Field(default=0.75, ge=0.0, le=1.0)
 
 
 class AppConfig(BaseSettings):
@@ -860,8 +925,10 @@ class AppConfig(BaseSettings):
 
     def with_overrides(self, overrides: dict[str, Any]) -> AppConfig:
         """Return a new validated ``AppConfig`` with dotted-key overrides on top."""
-        merged = {**self._load_overrides, **overrides}
-        return load_config(overrides=merged)
+        merged = _deep_merge(self.model_dump(mode="json"), dotted_to_nested(overrides))
+        out = type(self).model_validate(merged)
+        out._load_overrides = {**self._load_overrides, **overrides}
+        return out
 
 
 def load_config(

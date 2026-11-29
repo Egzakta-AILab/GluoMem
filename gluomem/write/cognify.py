@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from gluomem.kg.normalizer import predicate_family
+from gluomem.kg.normalizer import is_functional_predicate, predicate_family
 from gluomem.storage.scope import MemoryScope
 from gluomem.timeutil import utc_key
 
@@ -46,6 +47,7 @@ def _resolve_entity(
     *,
     kg: KnowledgeGraph,
     cfg: AppConfig,
+    valid_from: str | None = None,
     scope: MemoryScope | None = None,
 ) -> int | None:
     """Resolve one entity candidate to a valid KG entity ID (create if new)."""
@@ -62,6 +64,7 @@ def _resolve_entity(
         entity_type,
         candidate.name,
         properties=dict(candidate.properties) or None,
+        valid_from=valid_from,
         scope=scope,
     )
     return created.id
@@ -72,6 +75,7 @@ def _resolve_endpoint(
     *,
     kg: KnowledgeGraph,
     cfg: AppConfig,
+    valid_from: str | None = None,
     scope: MemoryScope | None = None,
 ) -> int | None:
     """Resolve a relation endpoint by name regardless of type (create untyped)."""
@@ -80,7 +84,7 @@ def _resolve_endpoint(
         return existing[0].id
     if cfg.kg.entity_type_mode == "drop":
         return None
-    return kg.create_entity(_UNTYPED, name, scope=scope).id
+    return kg.create_entity(_UNTYPED, name, valid_from=valid_from, scope=scope).id
 
 
 def cognify_text(
@@ -126,8 +130,6 @@ def cognify_texts(
             except Exception as exc:  # noqa: BLE001
                 raw.append(exc)
     else:
-        from concurrent.futures import ThreadPoolExecutor
-
         with ThreadPoolExecutor(max_workers=min(max_workers, len(thunks))) as pool:
             futures = [pool.submit(thunk) for _, thunk in thunks]
             for future in futures:
@@ -159,7 +161,7 @@ def resolve_cognify_result(
     entity_ids: list[int] = []
     name_to_id: dict[str, int] = {}
     for candidate in result.entities:
-        eid = _resolve_entity(candidate, kg=kg, cfg=cfg, scope=scope)
+        eid = _resolve_entity(candidate, kg=kg, cfg=cfg, valid_from=valid_from, scope=scope)
         if eid is None:
             continue
         if eid not in entity_ids:
@@ -172,13 +174,17 @@ def resolve_cognify_result(
     for rel in result.relations:
         source_id = name_to_id.get(rel.source) or name_to_id.get(rel.source.lower())
         if source_id is None:
-            source_id = _resolve_endpoint(rel.source, kg=kg, cfg=cfg, scope=scope)
+            source_id = _resolve_endpoint(
+                rel.source, kg=kg, cfg=cfg, valid_from=valid_from, scope=scope
+            )
             if source_id is not None:
                 name_to_id[rel.source] = source_id
                 name_to_id[rel.source.lower()] = source_id
         target_id = name_to_id.get(rel.target) or name_to_id.get(rel.target.lower())
         if target_id is None:
-            target_id = _resolve_endpoint(rel.target, kg=kg, cfg=cfg, scope=scope)
+            target_id = _resolve_endpoint(
+                rel.target, kg=kg, cfg=cfg, valid_from=valid_from, scope=scope
+            )
             if target_id is not None:
                 name_to_id[rel.target] = target_id
                 name_to_id[rel.target.lower()] = target_id
@@ -227,6 +233,12 @@ def retire_conflicting_relations(
     """Functional-edge invalidation for ``(s, rtype, t_old != t_new)`` ordered by valid time."""
     retired: list[int] = []
     for rel in new_relations:
+        if (
+            kg_cfg is not None
+            and kg_cfg.retire_mode == "functional_only"
+            and not is_functional_predicate(rel.relation_type, kg_cfg)
+        ):
+            continue
         if kg_cfg is not None:
             rtypes = predicate_family(rel.relation_type, kg_cfg)
         else:

@@ -37,7 +37,7 @@ def search_like(
     params.extend([*resolve_scope(scope).as_tuple(), now_iso(now), int(limit)])
     rows = backend.fetchall(
         f"SELECT id FROM memory_frames WHERE {clauses} "
-        f"AND {scope_sql()} AND {eligible_sql()} ORDER BY id ASC LIMIT ?",
+        f"AND {scope_sql()} AND {eligible_sql()} ORDER BY id DESC LIMIT ?",
         params,
     )
     return [int(row["id"]) for row in rows]

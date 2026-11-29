@@ -180,14 +180,18 @@ class PostgresConnectionPool:
         self._verify_on_open: bool = verify_schema
         self._verified: bool = False
 
-        self._pool: Any = ConnectionPool(
-            conninfo=dsn,
-            min_size=min_size,
-            max_size=max_size,
-            kwargs={"autocommit": True, "row_factory": dict_row},
-            configure=lambda conn: _configure_connection(conn, postgres_schema),
-            open=False,
-        )
+        pool_kwargs: dict[str, Any] = {
+            "conninfo": dsn,
+            "min_size": min_size,
+            "max_size": max_size,
+            "kwargs": {"autocommit": True, "row_factory": dict_row},
+            "configure": lambda conn: _configure_connection(conn, postgres_schema),
+            "open": False,
+        }
+        check_fn = getattr(ConnectionPool, "check_connection", None)
+        if check_fn is not None:
+            pool_kwargs["check"] = check_fn
+        self._pool: Any = ConnectionPool(**pool_kwargs)
         if open_pool:
             self.open()
 

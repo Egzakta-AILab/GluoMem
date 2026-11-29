@@ -10,14 +10,16 @@ Module mapping (config ``dspy.tasks.<task>.module``): ``predict`` →
 ``refine: {enabled: true, N: k}`` is wrapped in ``dspy.Refine`` for
 output-validity retries.
 
-Refine notes (dspy 3.2.1 behaviour):
+Refine notes (dspy 3.x behaviour):
 
 - the reward fn runs only AFTER the adapter successfully parsed the typed
   output — returning 1.0 with ``threshold=1.0`` therefore means "first valid
   parse wins" and the OfferFeedback LLM path never triggers;
-- a parse failure raises inside the attempt and Refine retries with a new
-  rollout id at ``temperature=1.0`` (the task temperature is bypassed by
-  design during retries);
+- upstream ``dspy.Refine.forward`` unconditionally copies the active LM at
+  ``temperature=1.0`` on every attempt; ``_BoundedRefine`` subclasses
+  ``dspy.Refine`` to keep attempt 0 at the configured task temperature and cap
+  retry temperatures to a bounded value (default ``0.3``) without breaking the
+  DSPy 3.x ``dspy.Refine`` API;
 - ``Refine`` MUTATES ``self.fail_count`` across calls and returns ``None``
   when every attempt failed — so the wrapper is constructed per invocation
   and a ``None`` prediction becomes ``ExtractionError``.
@@ -76,18 +78,108 @@ def build_module(task: str, cfg: AppConfig) -> dspy.Module:
     raise ValueError(f"dspy.tasks.{task}.module '{tc.module}' invalid; expected 'predict' or 'cot'")
 
 
+_DEFAULT_REFINE_MAX_TEMPERATURE = 0.3
+
+
+class _TempGuardedLM:
+    """Per-invocation LM proxy that bounds temperatures passed to ``LM.copy``."""
+
+    def __init__(
+        self,
+        lm: Any,
+        *,
+        base_temperature: float | None,
+        max_temperature: float,
+    ) -> None:
+        self._lm = lm
+        self._base_temperature = base_temperature
+        self._max_temperature = max_temperature
+        self._attempt = 0
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._lm, name)
+
+    def copy(self, **copy_kwargs: Any) -> Any:
+        if "temperature" in copy_kwargs:
+            if self._attempt == 0 and self._base_temperature is not None:
+                copy_kwargs["temperature"] = self._base_temperature
+            else:
+                cap = (
+                    max(self._base_temperature, self._max_temperature)
+                    if self._base_temperature is not None
+                    else self._max_temperature
+                )
+                copy_kwargs["temperature"] = min(float(copy_kwargs["temperature"]), cap)
+        self._attempt += 1
+        return self._lm.copy(**copy_kwargs)
+
+
+class _BoundedRefine(dspy.Refine):
+    """``dspy.Refine`` subclass that preserves deterministic/low-temperature safety."""
+
+    def __init__(
+        self,
+        *,
+        module: dspy.Module,
+        N: int,
+        reward_fn: Any,
+        threshold: float,
+        fail_count: int | None = None,
+        base_temperature: float | None = None,
+        max_temperature: float = _DEFAULT_REFINE_MAX_TEMPERATURE,
+    ) -> None:
+        super().__init__(
+            module=module,
+            N=N,
+            reward_fn=reward_fn,
+            threshold=threshold,
+            fail_count=fail_count,
+        )
+        self._base_temperature = base_temperature
+        self._max_temperature = max_temperature
+
+    def forward(self, **kwargs: Any) -> Any:
+        module_lm = self.module.get_lm()
+        lm = module_lm or dspy.settings.lm
+        if lm is None:
+            return super().forward(**kwargs)
+        base_temp = (
+            self._base_temperature
+            if self._base_temperature is not None
+            else (lm.kwargs.get("temperature") if hasattr(lm, "kwargs") else None)
+        )
+        guarded = _TempGuardedLM(
+            lm,
+            base_temperature=base_temp,
+            max_temperature=self._max_temperature,
+        )
+        original_module = self.module
+        if module_lm is not None:
+            cloned = original_module.deepcopy()
+            cloned.set_lm(None)
+            self.module = cloned
+        try:
+            with dspy.context(lm=guarded):
+                return super().forward(**kwargs)
+        finally:
+            self.module = original_module
+
+
 def _refine_wrap(module: dspy.Module, tc: DspyTaskConfig) -> dspy.Module:
     """Per-invocation Refine wrapper (Refine mutates fail_count across calls)."""
     refine = tc.refine or {}
     if not refine.get("enabled", False):
         return module
     n = int(refine.get("N", 1))
-    return dspy.Refine(
+    max_temp = float(refine.get("max_temperature", _DEFAULT_REFINE_MAX_TEMPERATURE))
+    return _BoundedRefine(
         module=module,
         N=n,
         reward_fn=_parse_validity_reward,
         threshold=1.0,
         fail_count=n,
+        base_temperature=tc.temperature,
+        max_temperature=max_temp,
     )
 
 

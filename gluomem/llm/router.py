@@ -20,20 +20,23 @@ if TYPE_CHECKING:
 
 _cache_lock = threading.Lock()
 _cache_configured = False
+_last_cache_config: tuple[bool, bool, str | None] | None = None
 
 
 def _ensure_cache(cfg: AppConfig) -> None:
-    """Configure the dspy disk cache once per process from ``cfg.dspy.cache``."""
-    global _cache_configured
+    """Configure the dspy cache whenever the effective cache settings change."""
+    global _cache_configured, _last_cache_config
+    cache_dir = str(Path(cfg.dspy.cache.dir).expanduser())
+    desired: tuple[bool, bool, str | None] = (cfg.dspy.cache.disk, False, cache_dir)
     with _cache_lock:
-        if _cache_configured:
+        if _cache_configured and _last_cache_config == desired:
             return
-        cache_dir = str(Path(cfg.dspy.cache.dir).expanduser())
         dspy.configure_cache(
-            enable_disk_cache=cfg.dspy.cache.disk,
-            enable_memory_cache=False,
-            disk_cache_dir=cache_dir,
+            enable_disk_cache=desired[0],
+            enable_memory_cache=desired[1],
+            disk_cache_dir=desired[2],
         )
+        _last_cache_config = desired
         _cache_configured = True
 
 
@@ -50,6 +53,8 @@ class LMRouter:
             schema_strict=cfg.dspy.schema_strict,
             validation_retries=cfg.dspy.validation_retries,
         )
+        self._task_lms: dict[str, dspy.LM] = {}
+        self._task_lm_lock = threading.Lock()
         _ensure_cache(cfg)
 
     def _task_cfg(self, task: str) -> DspyTaskConfig:
@@ -65,6 +70,7 @@ class LMRouter:
         *,
         temperature: float | None,
         max_tokens: int | None,
+        timeout: float | None = None,
     ) -> dspy.LM:
         kwargs: dict[str, Any] = dict(entry.extra)
         # The extraction policy owns retries, including when a model has legacy overrides.
@@ -78,6 +84,10 @@ class LMRouter:
             kwargs["temperature"] = temperature
         if max_tokens is not None:
             kwargs["max_tokens"] = max_tokens
+        if timeout is not None:
+            kwargs["timeout"] = timeout
+        elif "timeout" not in kwargs and self._cfg.dspy.timeout_seconds is not None:
+            kwargs["timeout"] = self._cfg.dspy.timeout_seconds
         api_key = os.environ.get(entry.api_key_env or "", "")
         try:
             return dspy.LM(
@@ -113,10 +123,21 @@ class LMRouter:
         return extra_body
 
     def lm_for(self, task: str) -> dspy.LM:
-        """Return the ``dspy.LM`` for a configured task."""
+        """Return the cached ``dspy.LM`` for a configured task."""
         tc = self._task_cfg(task)
-        entry = self._registry.resolve(tc.model or self._cfg.dspy.model)
-        return self._build_lm(entry, temperature=tc.temperature, max_tokens=tc.max_tokens)
+        with self._task_lm_lock:
+            cached = self._task_lms.get(task)
+            if cached is not None:
+                return cached
+            entry = self._registry.resolve(tc.model or self._cfg.dspy.model)
+            lm = self._build_lm(
+                entry,
+                temperature=tc.temperature,
+                max_tokens=tc.max_tokens,
+                timeout=tc.timeout_seconds,
+            )
+            self._task_lms[task] = lm
+            return lm
 
     def lm_for_model(
         self,
@@ -124,10 +145,16 @@ class LMRouter:
         *,
         temperature: float | None = None,
         max_tokens: int | None = None,
+        timeout: float | None = None,
     ) -> dspy.LM:
         """Return a ``dspy.LM`` for a registry model name."""
         entry = self._registry.resolve(name)
-        return self._build_lm(entry, temperature=temperature, max_tokens=max_tokens)
+        return self._build_lm(
+            entry,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            timeout=timeout,
+        )
 
     def assert_api_key(self, model_name: str) -> None:
         """Fail loudly when the model's ``api_key_env`` is missing or empty."""
