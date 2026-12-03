@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 import dspy
 
 from gluomem.config.registry import ModelRegistry
+from gluomem.llm.outputs import ExtractionLengthError
 from gluomem.llm.structured_adapter import make_adapter as _make_adapter
 
 if TYPE_CHECKING:
@@ -21,6 +22,41 @@ if TYPE_CHECKING:
 _cache_lock = threading.Lock()
 _cache_configured = False
 _last_cache_config: tuple[bool, bool, str | None] | None = None
+
+
+class EventClaimsLM(dspy.LM):
+    """Reject partial generations before DSPy can parse them as complete claims."""
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        if dspy.settings.disable_history:
+            # Receive this call's completion metadata without retaining any history.
+            with dspy.context(disable_history=False, gluomem_discard_history=True):
+                return super().__call__(*args, **kwargs)
+        return super().__call__(*args, **kwargs)
+
+    def update_history(self, entry: dict[str, Any]) -> None:
+        response = entry["response"]
+        # DSPy supplies native lm15 responses or a LiteLLM completion (including cache hits).
+        responses = response if isinstance(response, (list, tuple)) else (response,)
+
+        def field(obj: Any, name: str) -> Any:
+            return obj.get(name) if isinstance(obj, dict) else getattr(obj, name, None)
+
+        for item in responses:
+            choices = field(item, "choices") or ()
+            if any(field(candidate, "finish_reason") == "length" for candidate in (item, *choices)):
+                usage = entry.get("usage") or {}
+                counts = {
+                    key: usage[key]
+                    for key in ("prompt_tokens", "completion_tokens")
+                    if isinstance(usage.get(key), int)
+                }
+                raise ExtractionLengthError(
+                    "event claims reached the provider output limit",
+                    usage={self.model: counts} if counts else None,
+                )
+        if not getattr(dspy.settings, "gluomem_discard_history", False):
+            super().update_history(entry)
 
 
 def _ensure_cache(cfg: AppConfig) -> None:
@@ -71,6 +107,7 @@ class LMRouter:
         temperature: float | None,
         max_tokens: int | None,
         timeout: float | None = None,
+        lm_type: type[dspy.LM] = dspy.LM,
     ) -> dspy.LM:
         kwargs: dict[str, Any] = dict(entry.extra)
         # The extraction policy owns retries, including when a model has legacy overrides.
@@ -90,7 +127,7 @@ class LMRouter:
             kwargs["timeout"] = self._cfg.dspy.timeout_seconds
         api_key = os.environ.get(entry.api_key_env or "", "")
         try:
-            return dspy.LM(
+            return lm_type(
                 entry.provider_model,
                 api_key=api_key,
                 cache=self._cfg.dspy.cache.disk,
@@ -103,7 +140,7 @@ class LMRouter:
             clean_kwargs = {
                 k: v for k, v in kwargs.items() if k not in ("temperature", "max_tokens")
             }
-            lm = dspy.LM(
+            lm = lm_type(
                 entry.provider_model,
                 api_key=api_key,
                 cache=self._cfg.dspy.cache.disk,
@@ -135,6 +172,7 @@ class LMRouter:
                 temperature=tc.temperature,
                 max_tokens=tc.max_tokens,
                 timeout=tc.timeout_seconds,
+                lm_type=EventClaimsLM if task == "event_claims" else dspy.LM,
             )
             self._task_lms[task] = lm
             return lm

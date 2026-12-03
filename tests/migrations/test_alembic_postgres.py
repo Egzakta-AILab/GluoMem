@@ -20,12 +20,12 @@ from gluomem.migrations import (
 
 @pytest.mark.parametrize("command", ["heads", "upgrade", "downgrade"])
 def test_migration_cli(command: str, capsys: pytest.CaptureFixture[str]) -> None:
-    assert get_heads() == ["0004_p2"]
+    assert get_heads() == ["0005_offsets"]
     assert get_revisions()[0]["down_revision"] is None
     args = ["migrate", command]
     if command != "heads":
         args += [
-            "head" if command == "upgrade" else "0004_p2:base",
+            "head" if command == "upgrade" else "0005_offsets:base",
             "--sql",
             "--schema",
             "tenant_schema",
@@ -35,7 +35,7 @@ def test_migration_cli(command: str, capsys: pytest.CaptureFixture[str]) -> None
     assert main(args) == 0
     output = capsys.readouterr().out
     if command == "heads":
-        assert output.strip() == "0004_p2"
+        assert output.strip() == "0005_offsets"
     else:
         assert output.index("CREATE SCHEMA IF NOT EXISTS tenant_schema") < output.index(
             "tenant_schema.alembic_version"

@@ -577,6 +577,25 @@ def test_candidate_starvation_fix_surfaces_semantic_target_via_knn_rrf(
     db.close()
 
 
+def test_shared_quote_without_message_id_does_not_imply_user_authorship() -> None:
+    from gluomem.write.source_binding import MessageSegment, resolve_claim_provenance
+
+    bound = resolve_claim_provenance(
+        raw_message_id=None,
+        raw_verbatim_span="Call in June",
+        event_date_iso=None,
+        source_type="chat_turn",
+        default_frame_source="user_stated",
+        messages=[
+            MessageSegment("m1", "assistant", "Call in June"),
+            MessageSegment("m2", "user", "Call in June"),
+        ],
+    )
+    assert bound.message_id is None
+    assert bound.frame_source == "agent_inferred"
+    assert not bound.span_verified
+
+
 def test_attributed_assistant_and_tool_roles_with_bracketed_and_auto_bound_ids(
     frame_store: FrameStore, cfg: AppConfig
 ) -> None:
@@ -990,7 +1009,8 @@ def test_toolpack_memory_correct_records_conflicts_with_and_hooks_budget(
         },
     ]
     full_ctx = format_memory_context(sample_hits)
-    assert "[1 | fact | user_stated | 2026-11-20T00:00:00] First concise fact." in full_ctx
+    first_line = "[1 | fact | user_stated | event date 2026-11-20T00:00:00] First concise fact."
+    assert first_line in full_ctx
     assert "[2 | decision | tool_verified] Second longer decision" in full_ctx
 
     first_only_len = len(format_memory_context(sample_hits[:1]))

@@ -310,6 +310,8 @@ def build_metadata(dim: int = 384) -> sa.MetaData:
         text("source_ref", nullable=False),
         text("message_id"),
         text("verbatim_span"),
+        sa.Column("span_start", sa.Integer),
+        sa.Column("span_end", sa.Integer),
         text("message_role"),
         text("observed_at"),
         integer("span_verified", "0"),

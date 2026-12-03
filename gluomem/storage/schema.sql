@@ -253,6 +253,8 @@ CREATE TABLE IF NOT EXISTS memory_provenance (
     source_ref      TEXT NOT NULL,
     message_id      TEXT,
     verbatim_span   TEXT,
+    span_start      INTEGER,
+    span_end        INTEGER,
     message_role    TEXT,
     observed_at     TEXT,
     span_verified   INTEGER NOT NULL DEFAULT 0,

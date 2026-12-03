@@ -20,6 +20,8 @@ from dspy.utils.exceptions import (
     LMTransportError,
 )
 
+from gluomem.llm.outputs import ExtractionLengthError
+
 if TYPE_CHECKING:
     from collections.abc import Callable
 
@@ -37,6 +39,7 @@ _ERRORS = (
     (LMConfigurationError, "configuration", False),
     (LMInvalidRequestError, "invalid_request", False),
     (AdapterParseError, "output_validation", False),
+    (ExtractionLengthError, "output_length", False),
 )
 
 

@@ -41,6 +41,7 @@ from gluomem.llm.outputs import (
     ExtractedEvent,
     ExtractedFact,
     ExtractionError,
+    ExtractionLengthError,
     StoredCandidate,
 )
 from gluomem.llm.retry import run_with_retry
@@ -228,6 +229,10 @@ class DspyExtractors:
 
         try:
             pred = run_with_retry(execute, task=task, policy=self._cfg.dspy.retry)
+        except ExtractionLengthError as exc:
+            if self._cfg.dspy.track_usage:
+                self.usage.add(exc.usage)
+            raise
         except Exception as exc:
             raise ExtractionError("structured extraction failed") from exc
         if self._cfg.dspy.track_usage:

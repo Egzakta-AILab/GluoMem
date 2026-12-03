@@ -232,6 +232,7 @@ class SearchConfig(BaseModel):
     lane_fetch_mult: int = 2
     lane_fetch_time_mult: int = 10
     fts_or_fallback: bool = True
+    source_lexical_enabled: bool = False
     kg_bridge_expansion: bool = True
     rerank: RerankConfig = Field(default_factory=RerankConfig)
     abstain: AbstainConfig = Field(default_factory=AbstainConfig)
@@ -573,6 +574,7 @@ class WriteExtractionCacheConfig(BaseModel):
 class WriteConfig(BaseModel):
     frame_model: str = "ipb"
     extraction_backend: str = "dspy"
+    source_first: bool = False
     backdate_created_at: bool = False
     parallelism: int = Field(default=16, ge=1)
     max_concurrent_llm: int = Field(default=16, ge=1)

@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
+from functools import partial
 
 from gluomem.config.app_config import (
     AppConfig,
@@ -19,9 +20,18 @@ from gluomem.frames.store import Frame, FrameStore
 from gluomem.kg.graph import KnowledgeGraph
 from gluomem.search.sanitize import sanitize
 from gluomem.search.scoring import relevance, rrf
+from gluomem.search.sources import (
+    RecallSource,
+    format_source_evidence,
+    load_recall_sources,
+    search_recall_sources,
+)
 from gluomem.storage.backend import FtsStore, VectorStore
 from gluomem.storage.db import MindDB
+from gluomem.storage.event_window import EventWindow
 from gluomem.storage.scope import MemoryKind, MemoryScope, resolve_scope
+from gluomem.storage.sqlite_backend import SqliteFts5Store
+from gluomem.storage.sqlite_vec import SqliteVecStore
 from gluomem.timeutil import Clock, now_iso, parse_utc, to_storage, utc_key, utc_now
 from gluomem.write.outbox import EpisodicTurnHit, search_episodic_outbox
 
@@ -87,6 +97,7 @@ class SearchHit:
     rank: int = 0
     fusion: float = 0.0
     rerank: float | None = None
+    sources: list[RecallSource] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -139,6 +150,8 @@ class SearchCandidate:
     bfs_distance: int
     importance_level: str
     kg_rank: int | None = None
+    source_rank: int | None = None
+    source: RecallSource | None = None
 
 
 @dataclass
@@ -204,6 +217,7 @@ class HybridSearch:
         now_iso: str | None = None,
         kinds: Sequence[MemoryKind] | None = None,
         token_budget: int | None = None,
+        include_sources: bool = False,
     ) -> SearchResult:
         """Run a hybrid BM25 + vector search and return a :class:`SearchResult`."""
         cfg = self._cfg
@@ -232,6 +246,8 @@ class HybridSearch:
                 rrf_score = 1.0 / (cfg.search.rrf_k + row.kg_rank)
             else:
                 rrf_score = rrf(row.fts_rank, row.vec_rank, cfg.search.rrf_k)
+            if row.source_rank is not None:
+                rrf_score += 1.0 / (cfg.search.rrf_k + row.source_rank)
             rel = relevance(
                 days_since_created=row.days_since_created,
                 access_count=row.access_count,
@@ -276,6 +292,35 @@ class HybridSearch:
                 hits = packed
         else:
             hits = hits[:max_hits]
+
+        if include_sources and hits:
+            matched_sources = {row.frame.id: row.source for row in pool.rows if row.source}
+            sources = load_recall_sources(
+                self._db.backend,
+                [hit.frame.id for hit in hits if hit.frame.id not in matched_sources],
+                scope=s,
+                now_key=max(utc_key(eff_now), utc_key(self._clock())),
+            )
+            remaining_bytes = 8192
+            remaining_tokens = (
+                token_budget - sum(estimate_tokens(hit.frame.indexable_text) for hit in hits)
+                if token_budget is not None
+                else None
+            )
+            for hit in hits:
+                matched = matched_sources.get(hit.frame.id)
+                for source in [matched] if matched is not None else sources.get(hit.frame.id, []):
+                    evidence = format_source_evidence(source, event_time=hit.frame.event_time)
+                    size = len(evidence.encode("utf-8"))
+                    tokens = estimate_tokens(evidence)
+                    if size > remaining_bytes or (
+                        remaining_tokens is not None and tokens > remaining_tokens
+                    ):
+                        continue
+                    hit.sources.append(source)
+                    remaining_bytes -= size
+                    if remaining_tokens is not None:
+                        remaining_tokens -= tokens
 
         return SearchResult(
             hits=hits,
@@ -354,11 +399,31 @@ class HybridSearch:
         if allowed_kinds is not None and lane_fetch is None:
             fetch = max(fetch, max(1, limit) * max(4, int(cfg.search.lane_fetch_time_mult)))
         now_str = now_iso(now)
-        fts_ids = self._fts_lane(query, fetch, scope=scope, now_iso=now_str, kinds=kinds)
-        vec_ids = self._vec_lane(query, fetch, scope=scope, now_iso=now_str, kinds=kinds)
+        event_window = (since, until) if since is not None or until is not None else None
+        fts_ids = self._fts_lane(
+            query, fetch, scope=scope, now_iso=now_str, kinds=kinds, event_window=event_window
+        )
+        vec_ids = self._vec_lane(
+            query, fetch, scope=scope, now_iso=now_str, kinds=kinds, event_window=event_window
+        )
         fts_ranks = {fid: rank for rank, fid in enumerate(fts_ids)}
         vec_ranks = {fid: rank for rank, fid in enumerate(vec_ids)}
-        ids = list(dict.fromkeys([*fts_ids, *vec_ids]))
+        sources = (
+            search_recall_sources(
+                self._db.backend,
+                query,
+                fetch,
+                scope=scope,
+                now_key=max(now_str, utc_key(self._clock())),
+                kinds=kinds,
+                event_window=event_window,
+                stopwords=_FTS_OR_STOPWORDS,
+            )
+            if cfg.search.source_lexical_enabled
+            else {}
+        )
+        source_ranks = {fid: rank for rank, fid in enumerate(sources)}
+        ids = list(dict.fromkeys([*fts_ids, *vec_ids, *sources]))
         seen_ids = set(ids)
         errors = 0
         ctx: dict[int, int] = {}
@@ -405,6 +470,8 @@ class HybridSearch:
                     frame.access_count,
                     ctx.get(fid, cfg.scoring.bfs_depth + 1),
                     frame.importance,
+                    source_rank=source_ranks.get(fid),
+                    source=sources.get(fid),
                 )
             )
 
@@ -470,6 +537,7 @@ class HybridSearch:
         scope: MemoryScope,
         now_iso: str | None = None,
         kinds: Sequence[MemoryKind] | None = None,
+        event_window: EventWindow | None = None,
     ) -> list[int]:
         """BM25 lane: sanitize query and run FTS MATCH (with OR and LIKE fallbacks)."""
         s = resolve_scope(scope, default=self._scope)
@@ -477,12 +545,18 @@ class HybridSearch:
         if fetch <= 0:
             return []
         sanitized = sanitize(query)
+        if event_window is not None and isinstance(self._fts, SqliteFts5Store):
+            search = partial(self._fts.search, event_window=event_window)
+            search_like = partial(self._fts.search_like, event_window=event_window)
+        else:
+            search = self._fts.search
+            search_like = self._fts.search_like
         if not sanitized:
-            return self._fts.search_like(query, fetch, scope=s, now_iso=now_iso, kinds=kinds)
-        strict_ids = self._fts.search(
+            return search_like(query, fetch, scope=s, now_iso=now_iso, kinds=kinds)
+        strict_ids = search(
             sanitized, fetch, scope=s, now_iso=now_iso, match_any=False, kinds=kinds
         )
-        if self._cfg.search.fts_or_fallback and not strict_ids:
+        if self._cfg.search.fts_or_fallback and len(strict_ids) < fetch:
             raw_tokens = sanitized.split()
             if len(raw_tokens) >= 2:
                 meaningful = [
@@ -492,7 +566,7 @@ class HybridSearch:
                 ]
                 if not meaningful:
                     meaningful = raw_tokens
-                relaxed_ids = self._fts.search(
+                relaxed_ids = search(
                     " ".join(meaningful),
                     fetch,
                     scope=s,
@@ -517,6 +591,7 @@ class HybridSearch:
         scope: MemoryScope,
         now_iso: str | None = None,
         kinds: Sequence[MemoryKind] | None = None,
+        event_window: EventWindow | None = None,
     ) -> list[int]:
         """Vector lane: chunk-level KNN primary, supplemented by whole-frame KNN."""
         s = resolve_scope(scope, default=self._scope)
@@ -524,7 +599,10 @@ class HybridSearch:
         if fetch <= 0:
             return []
         qvec = embed_query_text(self._embedder, query)
-        chunk_hits = self._chunks_vec.search(qvec, fetch, scope=s, now_iso=now_iso, kinds=kinds)
+        chunk_search = self._chunks_vec.search
+        if event_window is not None and isinstance(self._chunks_vec, SqliteVecStore):
+            chunk_search = partial(self._chunks_vec.search, event_window=event_window)
+        chunk_hits = chunk_search(qvec, fetch, scope=s, now_iso=now_iso, kinds=kinds)
         ids: list[int] = []
         seen: set[int] = set()
         if chunk_hits:
@@ -540,7 +618,10 @@ class HybridSearch:
             if len(ids) >= min(fetch, 5):
                 return ids[:fetch]
 
-        frame_hits = self._frames_vec.search(qvec, fetch, scope=s, now_iso=now_iso, kinds=kinds)
+        frame_search = self._frames_vec.search
+        if event_window is not None and isinstance(self._frames_vec, SqliteVecStore):
+            frame_search = partial(self._frames_vec.search, event_window=event_window)
+        frame_hits = frame_search(qvec, fetch, scope=s, now_iso=now_iso, kinds=kinds)
         frame_ids = self._eligible(
             [int(fid) for fid, _dist in frame_hits], scope=s, now_iso=now_iso
         )

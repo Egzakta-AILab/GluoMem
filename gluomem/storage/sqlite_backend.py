@@ -15,6 +15,7 @@ from gluomem.search.multilingual import (
     fold_multilingual_text,
 )
 from gluomem.storage.backend import IncompatibleSchemaError
+from gluomem.storage.event_window import EventWindow, sqlite_event_window_sql
 from gluomem.storage.like import search_like
 from gluomem.storage.scope import (
     MemoryScope,
@@ -24,8 +25,9 @@ from gluomem.storage.scope import (
     scope_sql,
 )
 from gluomem.timeutil import now_iso as format_now_iso
+from gluomem.timeutil import utc_key
 
-SQLITE_SCHEMA_VERSION = 4
+SQLITE_SCHEMA_VERSION = 5
 
 _SCHEMA_PATH: Path = Path(__file__).with_name("schema.sql")
 
@@ -66,6 +68,12 @@ class SqliteBackend:
             raise
 
     def _configure_connection(self) -> None:
+        self.conn.create_function(
+            "gluomem_utc_key",
+            1,
+            lambda value: utc_key(value) if value is not None else None,
+            deterministic=True,
+        )
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("PRAGMA foreign_keys=ON")
         self.conn.enable_load_extension(True)
@@ -80,7 +88,7 @@ class SqliteBackend:
                 "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
             )
         }
-        if version in (1, 2, 3, SQLITE_SCHEMA_VERSION):
+        if 1 <= version <= SQLITE_SCHEMA_VERSION:
             for table in ("sessions", "memory_frames", "knowledge_entities", "knowledge_relations"):
                 columns = {row[1] for row in self.conn.execute(f"PRAGMA table_info({table})")}
                 if not {"tenant_id", "principal_id", "namespace"} <= columns:
@@ -231,6 +239,12 @@ class SqliteBackend:
                         "ON procedure_metadata("
                         "tenant_id, principal_id, namespace, verification_status);"
                     )
+                prov_cols = {
+                    row[1] for row in self.conn.execute("PRAGMA table_info(memory_provenance)")
+                }
+                for column in ("span_start", "span_end"):
+                    if column not in prov_cols:
+                        stmts.append(f"ALTER TABLE memory_provenance ADD COLUMN {column} INTEGER;")
                 stmts.append(f"PRAGMA user_version={SQLITE_SCHEMA_VERSION}; COMMIT;")
                 self.conn.executescript("\n".join(stmts))
             return
@@ -387,21 +401,30 @@ class SqliteFts5Store:
         now_iso: str | None = None,
         match_any: bool = False,
         kinds: Sequence[str] | None = None,
+        event_window: EventWindow | None = None,
     ) -> list[int]:
         if not sanitized_query or limit <= 0:
             return []
         eff_scope = resolve_scope(scope)
         eff_now = format_now_iso(now_iso)
         kind_clause, kind_params = kinds_sql(kinds, "m")
+        window_clause, window_params = sqlite_event_window_sql(event_window, "m.event_time")
         match_expr = expand_fts5_query(sanitized_query, match_any=match_any) or sanitized_query
         try:
             rows = self._backend.fetchall(
                 "SELECT f.rowid AS rowid FROM memory_frames_fts f "
                 "JOIN memory_frames m ON m.id = f.rowid "
                 f"WHERE memory_frames_fts MATCH ? AND {scope_sql('m')} "
-                f"AND {eligible_sql('m')}{kind_clause} "
+                f"AND {eligible_sql('m')}{kind_clause}{window_clause} "
                 "ORDER BY f.rank, f.rowid ASC LIMIT ?",
-                (match_expr, *eff_scope.as_tuple(), eff_now, *kind_params, int(limit)),
+                (
+                    match_expr,
+                    *eff_scope.as_tuple(),
+                    eff_now,
+                    *kind_params,
+                    *window_params,
+                    int(limit),
+                ),
             )
         except sqlite3.OperationalError:
             return []
@@ -415,8 +438,17 @@ class SqliteFts5Store:
         scope: MemoryScope | None = None,
         now_iso: str | None = None,
         kinds: Sequence[str] | None = None,
+        event_window: EventWindow | None = None,
     ) -> list[int]:
-        return search_like(self._backend, query, limit, scope=scope, now=now_iso, kinds=kinds)
+        return search_like(
+            self._backend,
+            query,
+            limit,
+            scope=scope,
+            now=now_iso,
+            kinds=kinds,
+            event_window=event_window,
+        )
 
     def get_text(self, rowid: int) -> str | None:
         val = self._backend.scalar(

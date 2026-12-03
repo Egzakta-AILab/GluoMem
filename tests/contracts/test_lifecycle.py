@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import pytest
@@ -22,13 +23,16 @@ from gluomem.write.events import (
     EventConflictError,
     SourceEvent,
     SourceEventMessage,
+    commit_source_event,
     get_frame_provenance,
     ingest_source_event,
     list_review_queue,
     pin_memory,
+    prepare_source_event,
     promote_episode_to_fact,
     review_memory,
 )
+from gluomem.write.outbox import search_episodic_outbox
 
 
 def _evt(text: str, event_id: str = "evt", **kwargs: Any) -> SourceEvent:
@@ -157,7 +161,7 @@ def test_tombstone_case_punctuation_suppression(
     assert_no_recall(variant, db=mind_db, store=frame_store, kg=kg)
 
 
-def test_correct_scrubs_old_value_and_forget_scrubs_chain(
+def test_correct_retires_current_value_and_forget_scrubs_chain(
     frame_store, mind_db, kg, cfg, assert_no_recall
 ):
     event = _evt("Release secret Thursday.")
@@ -165,18 +169,39 @@ def test_correct_scrubs_old_value_and_forget_scrubs_chain(
     with pytest.raises(ValueError, match="normalized content"):
         correct_memory(frame_store, old.id, "  Release  secret Thursday.  ")
     duplicate = frame_store.create_i_frame(old.gop_id, "Release secret Friday.")
-    correction = correct_memory(frame_store, old.id, duplicate.content)
+    correction = correct_memory(frame_store, old.id, duplicate.content, retain_history=True)
     new = correction.replacement_frame
     assert new.id != duplicate.id and new.supersedes == old.id
     assert correction.superseded_frame.superseded_by == new.id
     assert new.verified_by_user is True
     assert frame_store.lineage(new.id)[0].operation == "correct"
-    assert_no_recall("Thursday", db=mind_db, store=frame_store, kg=kg)
-    assert ingest_source_event(event, store=frame_store, cfg=cfg).frames == []
+    assert mind_db.fts.search("Thursday", 10, scope=frame_store.scope) == []
+    assert "Thursday" not in correction.superseded_frame.content
+    assert "Thursday" in mind_db.scalar(
+        "SELECT payload_json FROM source_events WHERE event_id = ?", (event.event_id,)
+    )
+    provenance = get_frame_provenance(mind_db.backend, old.id)[0]
+    assert provenance.verbatim_span is None
+    assert provenance.span_verified and provenance.span_start == 0
+    replay = ingest_source_event(event, store=frame_store, cfg=cfg)
+    assert replay.frames == [] and replay.provenance == []
     assert mind_db.scalar("SELECT COUNT(*) FROM memory_tombstones") == 0
     with pytest.raises(ValueError, match="active or candidate"):
         correct_memory(frame_store, old.id, "Fork.")
-    latest = correct_memory(frame_store, new.id, "Release secret Monday.").replacement_frame
+    latest = correct_memory(
+        frame_store, new.id, "Release secret Monday.", retain_history=True
+    ).replacement_frame
+    interim = get_frame_provenance(mind_db.backend, new.id)[0]
+    assert interim.span_verified and interim.verbatim_span is None
+    assert interim.observed_at == new.created_at
+    assert (
+        json.loads(
+            mind_db.scalar(
+                "SELECT payload_json FROM source_events WHERE id = ?", (interim.source_event_id,)
+            )
+        )["content"]
+        == "Release secret Friday."
+    )
     child = frame_store.create_p_frame(latest.gop_id, "Private delta.", latest.id)
     assert [f.id for f in version_lineage(frame_store, latest.id)] == [old.id, new.id, latest.id]
     assert export_memories(frame_store)["by_kind"]["fact"] == [duplicate.id, latest.id, child.id]
@@ -185,11 +210,64 @@ def test_correct_scrubs_old_value_and_forget_scrubs_chain(
         "forgotten"
     }
     assert_no_recall("Monday", db=mind_db, store=frame_store, kg=kg)
+    assert_no_recall("Thursday", db=mind_db, store=frame_store, kg=kg)
     assert_no_recall("Private delta", db=mind_db, store=frame_store, kg=kg)
     replay = ingest_source_event(
         _evt("release secret thursday", "ancestor"), store=frame_store, cfg=cfg
     )
     assert replay.frames == []
+
+
+def test_forget_superseded_turn_preserves_unrelated_session_turn(
+    frame_store, mind_db, kg, cfg, assert_no_recall
+):
+    original = "Old office on Juniper Lane."
+    unrelated = "Always order jasmine tea."
+    event = SourceEvent(
+        event_id="workspace",
+        source_ref="chat:workspace",
+        messages=[
+            SourceEventMessage(message_id="office", content=original),
+            SourceEventMessage(message_id="tea", content=unrelated),
+        ],
+    )
+    result = ingest_source_event(event, store=frame_store, cfg=cfg)
+    old, unaffected = result.frames
+    prepared = prepare_source_event(event, store=frame_store, cfg=cfg)
+    replacement = correct_memory(
+        frame_store, old.id, "Moved to Oak Drive.", retain_history=True
+    ).replacement_frame
+
+    replay = commit_source_event(prepared, store=frame_store)
+    assert [f.id for f in replay.frames] == [unaffected.id]
+    assert all(p.frame_id == unaffected.id for p in replay.provenance)
+    assert search_episodic_outbox(mind_db.backend, "Juniper", scope=frame_store.scope) == []
+    payload_sql = "SELECT payload_json FROM source_events WHERE id = ?"
+    assert original in mind_db.scalar(payload_sql, (result.event_row_id,))
+
+    with pytest.raises(ValueError, match="superseded"):
+        forget_memory(frame_store, replacement.id, version_only=True)
+    forget_memory(frame_store, old.id, version_only=True)
+    forget_memory(frame_store, old.id, version_only=True)
+    payload = json.loads(mind_db.scalar(payload_sql, (result.event_row_id,)))
+    assert [message["content"] for message in payload["messages"]] == ["", unrelated]
+    assert frame_store.get_frame(unaffected.id).content == unrelated
+    assert frame_store.get_frame(replacement.id).status == "active"
+    assert_no_recall("Juniper", db=mind_db, store=frame_store, kg=kg)
+
+
+def test_version_withdrawal_refuses_to_preserve_a_copy_of_the_old_source(
+    frame_store, cfg, mind_db, kg, assert_no_recall
+):
+    old = ingest_source_event(_evt("Juniper Lane"), store=frame_store, cfg=cfg).frames[0]
+    replacement = correct_memory(
+        frame_store, old.id, "I moved from Juniper Lane to Oak Drive.", retain_history=True
+    ).replacement_frame
+    with pytest.raises(ValueError, match="forget the full chain"):
+        forget_memory(frame_store, old.id, version_only=True)
+    assert frame_store.get_frame(replacement.id).status == "active"
+    forget_memory(frame_store, old.id)
+    assert_no_recall("Juniper Lane", db=mind_db, store=frame_store, kg=kg)
 
 
 def test_correction_allows_fresh_evidence_of_old_value(frame_store, cfg):
@@ -203,6 +281,16 @@ def test_correction_allows_fresh_evidence_of_old_value(frame_store, cfg):
         .content
         == old.content
     )
+
+
+def test_hard_correction_erases_preceding_correction_source(
+    frame_store, cfg, mind_db, kg, assert_no_recall
+):
+    old = ingest_source_event(_evt("First private value."), store=frame_store, cfg=cfg).frames[0]
+    middle = correct_memory(frame_store, old.id, "Second private value.").replacement_frame
+    correct_memory(frame_store, middle.id, "Current public value.")
+    assert_no_recall("First private value.", db=mind_db, store=frame_store, kg=kg)
+    assert_no_recall("Second private value.", db=mind_db, store=frame_store, kg=kg)
 
 
 def test_correction_failure_rolls_back(frame_store, mind_db, monkeypatch):

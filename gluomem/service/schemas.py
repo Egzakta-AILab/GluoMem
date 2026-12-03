@@ -90,6 +90,7 @@ class RecallRequest(_Req):
     now_iso: str | None = Field(default=None, max_length=64)
     kinds: list[MemoryKind] | None = Field(default=None, max_length=16)
     token_budget: int | None = Field(default=None, ge=1, le=200_000)
+    include_sources: bool = False
 
     @field_validator("since", "until", "now_iso")
     @classmethod
@@ -113,6 +114,15 @@ class ReviewRequest(_Req):
 
 class CorrectRequest(_Req):
     new_content: str = Field(min_length=1, max_length=100_000)
+    retain_history: bool = False
+    event_time: str | None = Field(default=None, max_length=64)
+
+    @field_validator("event_time")
+    @classmethod
+    def valid_time(cls, value: str | None) -> str | None:
+        if value is not None:
+            parse_utc(value)
+        return value
 
 
 class RetractSourceRequest(_Req):
@@ -145,9 +155,14 @@ class ExpandSourceRequest(_Req):
     gop_id: str | None = Field(default=None, min_length=1, max_length=256)
     source_ref: str | None = Field(default=None, min_length=1, max_length=1024)
     token_budget: int = Field(default=2000, ge=1, le=200_000)
+    include_history: bool = False
 
     @model_validator(mode="after")
     def require_target(self) -> ExpandSourceRequest:
+        if self.include_history and (
+            self.frame_id is None or self.gop_id is not None or self.source_ref is not None
+        ):
+            raise ValueError("Historical expansion requires a single frame_id")
         if self.frame_id is None and self.gop_id is None and self.source_ref is None:
             raise ValueError("Provide at least one of frame_id, gop_id, or source_ref")
         return self

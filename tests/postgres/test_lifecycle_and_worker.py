@@ -87,15 +87,23 @@ def test_postgres_hard_erasure_and_sibling_scope_isolation(
         == []
     )
 
-    # 3. correct_memory scrubs superseded plaintext while keeping new value searchable
+    # 3. correct_memory retires the old frame while preserving historical source evidence
     old_claim = "Deployment freeze starts Wednesday."
     evt_b = _evt(old_claim, "alice-b", scope=target, source_ref="doc-b")
     frame_b = ingest_source_event(evt_b, store=alice_store, cfg=cfg).frames[0]
     corr = correct_memory(
-        alice_store, frame_b.id, "Deployment freeze starts Thursday.", scope=target
+        alice_store,
+        frame_b.id,
+        "Deployment freeze starts Thursday.",
+        scope=target,
+        retain_history=True,
     )
     assert corr.replacement_frame.supersedes == frame_b.id
-    assert_no_recall("Wednesday", db=mind_db, store=alice_store, kg=alice_kg)
+    assert mind_db.fts.search("Wednesday", 10, scope=target) == []
+    assert "Wednesday" not in corr.superseded_frame.content
+    assert old_claim in mind_db.scalar(
+        "SELECT payload_json FROM source_events WHERE event_id = 'alice-b'"
+    )
     assert mind_db.fts.search("Thursday", 10, scope=target) == [corr.replacement_frame.id]
 
     # 4. retract_source scrubs exclusively supported frames and retains shared ones

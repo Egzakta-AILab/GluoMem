@@ -31,7 +31,6 @@ from gluomem.client.models import (
     PostCompactResponse,
     ProcedureResponse,
     ProvenanceModel,
-    RecallHitModel,
     RecallResponse,
     RetractSourceResponse,
     ReviewResponse,
@@ -81,6 +80,7 @@ from gluomem.kg.graph import KnowledgeGraph
 from gluomem.llm.outputs import Extractors
 from gluomem.mcp.server import McpServer
 from gluomem.search.hybrid import HybridSearch
+from gluomem.search.sources import recall_hit_model
 from gluomem.service.auth import (
     HEADER_NAMESPACE,
     HEADER_PRINCIPAL,
@@ -595,17 +595,11 @@ def create_app(
             now_iso=req.now_iso,
             kinds=req.kinds,
             token_budget=req.token_budget,
+            include_sources=True,
         )
         frames = rt._frames([hit.frame for hit in result.hits], scope)
         hits = [
-            RecallHitModel(
-                frame=frame,
-                rrf=hit.rrf,
-                relevance=hit.relevance,
-                fusion=hit.fusion,
-                rerank=hit.rerank,
-                final=hit.final,
-            )
+            recall_hit_model(hit, frame, include_sources=req.include_sources)
             for hit, frame in zip(result.hits, frames, strict=True)
         ]
         return RecallResponse(
@@ -711,6 +705,8 @@ def create_app(
             rt.store,
             frame_id,
             req.new_content,
+            retain_history=req.retain_history,
+            event_time=req.event_time,
             scope=scope,
             kg=rt.kg,
             cfg=cfg,
@@ -728,6 +724,16 @@ def create_app(
         rt: Annotated[_Runtime, Depends(runtime)],
     ) -> ForgetResponse:
         return ForgetResponse.model_validate(forget_memory(rt.store, frame_id, scope=scope))
+
+    @app.delete("/v1/memories/{frame_id}/version", response_model=ForgetResponse)
+    def forget_version(
+        frame_id: int,
+        scope: Annotated[MemoryScope, Depends(require_scope)],
+        rt: Annotated[_Runtime, Depends(runtime)],
+    ) -> ForgetResponse:
+        return ForgetResponse.model_validate(
+            forget_memory(rt.store, frame_id, scope=scope, version_only=True)
+        )
 
     @app.post("/v1/sources:retract", response_model=RetractSourceResponse)
     def retract(
@@ -839,6 +845,7 @@ def create_app(
             source_ref=req.source_ref,
             scope=scope,
             token_budget=req.token_budget,
+            include_history=req.include_history,
         )
         return rt._expanded_source(expanded, scope)
 

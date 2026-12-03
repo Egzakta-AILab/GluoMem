@@ -178,6 +178,14 @@ class ExtractionError(RuntimeError):
     """Raised when an extraction task fails after retries are exhausted."""
 
 
+class ExtractionLengthError(ExtractionError):
+    """The provider explicitly ended an event-claims response at its output limit."""
+
+    def __init__(self, message: str, *, usage: dict[str, dict[str, int]] | None = None) -> None:
+        super().__init__(message)
+        self.usage = usage
+
+
 @runtime_checkable
 class Extractors(Protocol):
     """The typed extraction facade the write path programs against."""

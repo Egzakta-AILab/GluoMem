@@ -73,7 +73,10 @@ class EventClaimExtraction(dspy.Signature):
     Black Friday'), conditions/scope (e.g. 'for this two-week trial'), negations,
     and entity provenance in self-contained claim text; set event_date ONLY when
     an explicit or resolvable calendar date is grounded in the text (otherwise
-    null). Use assistant messages to resolve elliptical user replies (e.g. 'Yes,
+    null). Resolve relative dates against the message's observed_at when available.
+    The participant identifies the speaker. Attribute quotes about another person to
+    their stated subject. Copy verbatim spans from the message body. Use assistant
+    messages to resolve elliptical user replies (e.g. 'Yes,
     option B', attributing user confirmations to the user message_id) and extract
     concrete assistant-originated recommendations/plans as attributed claims
     ('The assistant recommended ...' with the assistant message_id), ignoring

@@ -54,19 +54,19 @@ def _is_lexical_char(ch: str) -> bool:
     return ch == "_" or unicodedata.category(ch)[0] in ("L", "N", "M")
 
 
-def validate_quote_alignment(source: str, quote: str) -> bool:
-    """Verify ``quote`` appears verbatim in ``source`` on Unicode lexical boundaries.
+def aligned_quote_start(source: str, quote: str) -> int | None:
+    """Locate a verbatim quote on Unicode lexical boundaries.
 
     Allows interior hyphens and apostrophes (``-'’``) while rejecting accidental
     mid-word substring matches (e.g. ``'cat'`` inside ``'category'`` or ``'54'``
     inside ``'5432'``).
     """
     if not source or not quote or not quote.strip():
-        return False
+        return None
     qlen = len(quote)
     slen = len(source)
     if qlen > slen:
-        return False
+        return None
     starts_lex = _is_lexical_char(quote[0])
     ends_lex = _is_lexical_char(quote[-1])
 
@@ -74,13 +74,17 @@ def validate_quote_alignment(source: str, quote: str) -> bool:
     while True:
         pos = source.find(quote, start)
         if pos < 0:
-            return False
+            return None
         end = pos + qlen
         left_ok = not starts_lex or pos == 0 or not _is_lexical_char(source[pos - 1])
         right_ok = not ends_lex or end == slen or not _is_lexical_char(source[end])
         if left_ok and right_ok:
-            return True
+            return pos
         start = pos + 1
+
+
+def validate_quote_alignment(source: str, quote: str) -> bool:
+    return aligned_quote_start(source, quote) is not None
 
 
 def _normalize_message_id(raw: str | None) -> str | None:
@@ -101,7 +105,7 @@ def map_frame_source(
     if source_type == "chat_turn":
         if message_role is None:
             return "user_stated"
-        return _CHAT_ROLE_TO_FRAME_SOURCE.get(message_role.strip().lower(), "user_stated")
+        return _CHAT_ROLE_TO_FRAME_SOURCE.get(message_role.strip().lower(), "agent_inferred")
     return default_frame_source
 
 
@@ -141,13 +145,19 @@ def resolve_claim_provenance(
         mid = cand_mid
     elif raw_span and non_empty:
         aligned = [m.message_id for m in non_empty if validate_quote_alignment(m.content, raw_span)]
-        mid = aligned[0] if len(aligned) == 1 else eff_default_mid
+        if len(aligned) == 1:
+            mid = aligned[0]
+        else:
+            mid = eff_default_mid if not aligned else None
     else:
         mid = eff_default_mid
 
     matched_msg = msg_by_id.get(mid) if mid is not None else None
     message_role = matched_msg.role if matched_msg is not None else None
-    frame_source = map_frame_source(source_type, message_role, default_frame_source)
+    if source_type == "chat_turn" and non_empty and matched_msg is None:
+        frame_source: FrameSourceName = "agent_inferred"
+    else:
+        frame_source = map_frame_source(source_type, message_role, default_frame_source)
 
     if matched_msg is not None and matched_msg.timestamp:
         observed_at = matched_msg.timestamp
@@ -157,7 +167,8 @@ def resolve_claim_provenance(
     if matched_msg is not None:
         target_source_text = matched_msg.content
     elif non_empty:
-        target_source_text = "\n".join(m.content for m in non_empty)
+        # A verbatim citation needs one attributable message.
+        target_source_text = ""
     else:
         target_source_text = (event_content or "").strip()
 
@@ -183,6 +194,7 @@ __all__ = [
     "BoundProvenance",
     "FrameSourceName",
     "MessageSegment",
+    "aligned_quote_start",
     "map_frame_source",
     "resolve_claim_provenance",
     "validate_quote_alignment",

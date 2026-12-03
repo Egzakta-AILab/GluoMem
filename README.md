@@ -47,6 +47,23 @@ The core package is small. Model-backed components are optional extras. When a c
 
 ## Quickstart
 
+For source-event workloads, `search.source_lexical_enabled=true` adds a bounded search over verified original passages. A passage can bring its linked eligible frame into the result even when the frame summary omits the query terms. The option defaults to false. SQLite applies explicit event dates before limiting full-text, substring, and vector candidates. To evaluate the alternative DeepSeek event writer, load the [pinned GEPA profile](artifacts/dspy-gepa-writer/README.md).
+
+Embedded hosts can opt in to local BM25 over a specific transcript by passing the source-event receipt IDs already authorized for the request:
+
+```python
+packet = client.recall_transcript(
+    query,
+    source_event_row_ids=receipt_ids_in_source_order,
+    scope=authorized_scope,
+    max_bytes=4096,
+)
+```
+
+The method verifies each passage against the current source payload and eligible frame in the supplied `MemoryScope`. Superseded, expired, forgotten, or withdrawn evidence is excluded before ranking. Admit replacement receipt IDs explicitly. Set `join_pages=True` for consecutive chunks of the same transcript. A missing or ambiguous chunk ends the joined segment. The embedded method rebuilds the ranker per call from at most 512 admitted events and 256 KiB of verified text. It returns up to 4,096 UTF-8 bytes in caller-supplied source order. The host authorizes the scope and receipt IDs. This method has no HTTP endpoint.
+
+For queries that paraphrase earlier conversation turns, the embedded SDK also supports local semantic transcript recall over the same admitted sources. The host supplies a local text-embedding model and can reuse the document vectors across queries. [Semantic transcript SDK example](docs/semantic-transcript.md)
+
 Requires Python 3.11 or newer and [uv](https://docs.astral.sh/uv/). The checks below make no paid model calls; dependency installation may require network access.
 
 ```bash

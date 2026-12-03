@@ -13,6 +13,7 @@ from gluomem.storage.backend import (
     VectorStore,
     assert_dim,
 )
+from gluomem.storage.event_window import EventWindow, sqlite_event_window_sql
 from gluomem.storage.scope import (
     MemoryScope,
     eligible_sql,
@@ -61,6 +62,7 @@ class SqliteVecStore:
         scope: MemoryScope | None = None,
         now_iso: str | None = None,
         kinds: Sequence[str] | None = None,
+        event_window: EventWindow | None = None,
     ) -> list[tuple[int, float]]:
         if k <= 0:
             return []
@@ -69,6 +71,7 @@ class SqliteVecStore:
         eff_scope = resolve_scope(scope)
         eff_now = format_now_iso(now_iso)
         kind_clause, kind_params = kinds_sql(kinds, "m")
+        window_clause, window_params = sqlite_event_window_sql(event_window, "m.event_time")
         if self.table == "memory_frames_vec":
             join = "JOIN memory_frames_vec v ON v.rowid = m.id"
         else:
@@ -79,11 +82,11 @@ class SqliteVecStore:
         sql = (
             "SELECT v.rowid AS rowid, vec_distance_L2(v.embedding, ?) AS distance "
             f"FROM memory_frames m {join} "
-            f"WHERE {scope_sql('m')} AND {eligible_sql('m')}{kind_clause} "
+            f"WHERE {scope_sql('m')} AND {eligible_sql('m')}{kind_clause}{window_clause} "
             "ORDER BY distance ASC, v.rowid ASC LIMIT ?"
         )
         rows = self._conn.execute(
-            sql, (blob, *eff_scope.as_tuple(), eff_now, *kind_params, int(k))
+            sql, (blob, *eff_scope.as_tuple(), eff_now, *kind_params, *window_params, int(k))
         ).fetchall()
         return [(int(r[0]), float(r[1])) for r in rows]
 

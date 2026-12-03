@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from typing import Any
 
 from gluomem.context.procedures import list_procedures
@@ -19,7 +19,7 @@ from gluomem.frames.provenance import ProvenanceRecord, get_frames_provenance
 from gluomem.frames.sessions import list_active_sessions
 from gluomem.frames.store import _COLUMNS, Frame, FrameStore
 from gluomem.storage.scope import MemoryScope, eligible_sql, resolve_scope, scope_sql
-from gluomem.timeutil import now_utc_iso
+from gluomem.timeutil import now_utc_iso, utc_key
 
 _L0_OPEN = '<l0_core_memory contract="apply_preferences_ground_facts">'
 _L0_CLOSE = "</l0_core_memory>"
@@ -263,6 +263,17 @@ def _load_authorized_turns(
     if not allowed_refs and not allowed_eids:
         return []
 
+    # Whole turns can contain a retired fact next to a still-current one.
+    # For such envelopes, callers can follow individual verified claim spans.
+    def whole_event_visible(event_column: str) -> str:
+        return (
+            " AND NOT EXISTS (SELECT 1 FROM memory_provenance p "
+            "JOIN memory_frames m ON m.id = p.frame_id "
+            f"WHERE p.source_event_id = {event_column} AND NOT ({eligible_sql('m')})) "
+        )
+
+    now_key = utc_key(now_utc_iso())
+
     clauses: list[str] = []
     params: list[Any] = [*scope.as_tuple()]
     if allowed_refs:
@@ -284,8 +295,9 @@ def _load_authorized_turns(
         "WHERE r.tenant_id = t.tenant_id AND r.principal_id = t.principal_id "
         "AND r.namespace = t.namespace AND r.source_ref = t.source_ref"
         ") "
-        "ORDER BY t.source_event_id ASC, t.turn_index ASC",
-        params,
+        + whole_event_visible("t.source_event_id")
+        + "ORDER BY t.source_event_id ASC, t.turn_index ASC",
+        (*params, now_key),
     )
     turns: list[dict[str, Any]] = [
         {
@@ -323,8 +335,8 @@ def _load_authorized_turns(
         "SELECT 1 FROM source_retractions r "
         "WHERE r.tenant_id = se.tenant_id AND r.principal_id = se.principal_id "
         "AND r.namespace = se.namespace AND r.source_ref = se.source_ref"
-        ") ORDER BY se.id ASC",
-        ev_params,
+        ")" + whole_event_visible("se.id") + "ORDER BY se.id ASC",
+        (*ev_params, now_key),
     )
     for row in ev_rows:
         raw_payload = str(row["payload_json"] or "").strip()
@@ -386,10 +398,13 @@ def expand_memory_source(
     source_ref: str | None = None,
     scope: MemoryScope | None = None,
     token_budget: int = 2000,
+    include_history: bool = False,
 ) -> ExpandedSourceResult:
     """L2 drill-down: reconstruct I+P+B units, safe lineage, provenance, and non-retracted turns."""
     if frame_id is None and gop_id is None and source_ref is None:
         raise ValueError("Provide at least one of frame_id, gop_id, or source_ref")
+    if include_history and (frame_id is None or gop_id is not None or source_ref is not None):
+        raise ValueError("Historical expansion requires a single frame_id")
 
     eff_scope = resolve_scope(scope, default=store.scope)
     retracted_refs = _retracted_refs_for_scope(store, eff_scope)
@@ -397,6 +412,7 @@ def expand_memory_source(
 
     units: list[dict[str, Any]] = []
     lineage_entries: list[dict[str, Any]] = []
+    retired: dict[int, Frame] = {}
     candidate_refs: set[str] = set()
     candidate_event_ids: set[int] = set()
     unit_frame_ids: list[int] = []
@@ -411,6 +427,8 @@ def expand_memory_source(
         target = store.get_frame(frame_id, scope=eff_scope)
         chain = version_lineage(store, target.id, scope=eff_scope)
         for item in chain:
+            if include_history and item.status == "superseded":
+                retired[item.id] = item
             entry, was_redacted = _safe_lineage_entry(item)
             lineage_entries.append(entry)
             if was_redacted:
@@ -506,6 +524,26 @@ def expand_memory_source(
             lline = f"[lineage:{entry['id']} | status={entry['status']}] {label}"
             if _fits(lline):
                 rendered_lines.append(lline)
+
+    if retired:
+        from gluomem.search.sources import format_source_evidence, load_recall_sources
+
+        sources = load_recall_sources(
+            store._backend,
+            list(retired),
+            scope=eff_scope,
+            now_key=utc_key(now_utc_iso()),
+            historical=True,
+        )
+        for entry in lineage_entries:
+            for source in sources.get(entry["id"], ()):
+                evidence = format_source_evidence(
+                    source, event_time=retired[entry["id"]].event_time
+                )
+                line = f"[superseded frame {entry['id']}] {evidence}"
+                if _fits(line):
+                    rendered_lines.append(line)
+                    entry.setdefault("sources", []).append(asdict(source))
 
     fitted_turns: list[dict[str, Any]] = []
     for turn in raw_turns:

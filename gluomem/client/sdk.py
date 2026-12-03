@@ -31,7 +31,6 @@ from gluomem.client.models import (
     PostCompactResponse,
     ProcedureResponse,
     ProvenanceModel,
-    RecallHitModel,
     RecallResponse,
     RetractSourceResponse,
     ReviewResponse,
@@ -49,12 +48,14 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from gluomem.config.app_config import AppConfig
+    from gluomem.context.evidence_selection import EvidenceSelection
     from gluomem.embedding.base import Embedder
     from gluomem.embedding.reranker import Reranker
     from gluomem.frames.store import Frame, FrameStore
     from gluomem.kg.graph import KnowledgeGraph
     from gluomem.llm.outputs import Extractors
     from gluomem.search.hybrid import HybridSearch
+    from gluomem.search.semantic_transcript import SemanticTranscriptSearch
     from gluomem.service.jobs import JobQueue
     from gluomem.storage.db import MindDB
     from gluomem.storage.scope import MemoryScope
@@ -185,6 +186,7 @@ class _Operations:
         now_iso: str | None = None,
         kinds: Sequence[MemoryKind] | None = None,
         token_budget: int | None = None,
+        include_sources: bool = False,
         scope: Any = None,
     ) -> _Spec[RecallResponse]:
         body: dict[str, Any] = {
@@ -199,6 +201,8 @@ class _Operations:
             body["kinds"] = list(kinds)
         if token_budget is not None:
             body["token_budget"] = token_budget
+        if include_sources:
+            body["include_sources"] = True
         return self._spec(
             "POST",
             "/v1/memories:recall",
@@ -272,18 +276,32 @@ class _Operations:
         )
 
     def correct_memory(
-        self, frame_id: int, new_content: str, *, scope: Any = None
+        self,
+        frame_id: int,
+        new_content: str,
+        *,
+        scope: Any = None,
+        retain_history: bool = False,
+        event_time: str | None = None,
     ) -> _Spec[CorrectResponse]:
         return self._spec(
             "POST",
             f"/v1/memories/{frame_id}:correct",
             CorrectResponse,
             scope=scope,
-            json={"new_content": new_content},
+            json={
+                "new_content": new_content,
+                **({"retain_history": True} if retain_history else {}),
+                **({"event_time": event_time} if event_time is not None else {}),
+            },
         )
 
-    def forget_memory(self, frame_id: int, *, scope: Any = None) -> _Spec[ForgetResponse]:
-        return self._spec("DELETE", f"/v1/memories/{frame_id}", ForgetResponse, scope=scope)
+    def forget_memory(
+        self, frame_id: int, *, scope: Any = None, version_only: bool = False
+    ) -> _Spec[ForgetResponse]:
+        # A distinct path makes an older server reject a version-only request.
+        path = f"/v1/memories/{frame_id}" + ("/version" if version_only else "")
+        return self._spec("DELETE", path, ForgetResponse, scope=scope)
 
     def retract_source(self, source_ref: str, *, scope: Any = None) -> _Spec[RetractSourceResponse]:
         return self._spec(
@@ -353,6 +371,7 @@ class _Operations:
         gop_id: str | None = None,
         source_ref: str | None = None,
         token_budget: int = 2000,
+        include_history: bool = False,
         scope: Any = None,
     ) -> _Spec[ExpandedSourceResponse]:
         return self._spec(
@@ -365,6 +384,7 @@ class _Operations:
                 "gop_id": gop_id,
                 "source_ref": source_ref,
                 "token_budget": token_budget,
+                **({"include_history": True} if include_history else {}),
             },
         )
 
@@ -1188,9 +1208,11 @@ class EmbeddedMemoryClient:
         now_iso: str | None = None,
         kinds: Sequence[MemoryKind] | None = None,
         token_budget: int | None = None,
+        include_sources: bool = False,
         scope: Any = None,
     ) -> RecallResponse:
         # Lazy imports preserve light `gluomem.client` import boundary (no storage/numpy on import).
+        from gluomem.search.sources import recall_hit_model
         from gluomem.service.schemas import RecallRequest
 
         def _op() -> RecallResponse:
@@ -1205,6 +1227,7 @@ class EmbeddedMemoryClient:
                     "now_iso": now_iso,
                     "kinds": list(kinds) if kinds is not None else None,
                     "token_budget": token_budget,
+                    "include_sources": include_sources,
                 }
             )
             if req.profile not in self.cfg.scoring.profiles:
@@ -1220,17 +1243,11 @@ class EmbeddedMemoryClient:
                 now_iso=req.now_iso,
                 kinds=req.kinds,
                 token_budget=req.token_budget,
+                include_sources=True,
             )
             frames = self._frames([hit.frame for hit in result.hits], eff_scope)
             hits = [
-                RecallHitModel(
-                    frame=frame,
-                    rrf=hit.rrf,
-                    relevance=hit.relevance,
-                    fusion=hit.fusion,
-                    rerank=hit.rerank,
-                    final=hit.final,
-                )
+                recall_hit_model(hit, frame, include_sources=req.include_sources)
                 for hit, frame in zip(result.hits, frames, strict=True)
             ]
             return RecallResponse(
@@ -1238,6 +1255,222 @@ class EmbeddedMemoryClient:
                 abstained=result.abstained,
                 abstention=asdict(result.abstention) if result.abstention is not None else {},
                 latency_ms=round((time.perf_counter() - started) * 1000, 3),
+            )
+
+        return self._call(_op)
+
+    def recall_transcript(
+        self,
+        query: str,
+        *,
+        source_event_row_ids: Sequence[int],
+        scope: MemoryScope,
+        join_pages: bool = False,
+        max_bytes: int = 4096,
+        rank_adjacent: bool = False,
+    ) -> str:
+        """Rank active verified transcript excerpts from explicitly admitted events.
+
+        Supply ingest receipt IDs in source chronology and pass an authorized scope.
+        For consecutive chunks of a single transcript, request exact page joining.
+        Each call reads the current source and frame lifecycle state.
+        On embedded SQLite, set `rank_adjacent=True` to expand lexical ranking
+        to neighboring units in the same verified segment and dated section.
+        """
+        from gluomem.search.transcript import recall_transcript
+        from gluomem.storage.scope import MemoryScope as _MemoryScope
+
+        def _op() -> str:
+            if not isinstance(scope, _MemoryScope):
+                raise ValueError("Transcript recall requires an explicit MemoryScope")
+            return recall_transcript(
+                self.db.backend,
+                query,
+                tuple(source_event_row_ids),
+                scope=scope,
+                join_pages=join_pages,
+                max_bytes=max_bytes,
+                rank_adjacent=rank_adjacent,
+            )
+
+        return self._call(_op)
+
+    def recall_transcript_passages(
+        self,
+        query: str,
+        *,
+        source_event_row_ids: Sequence[int],
+        scope: MemoryScope,
+        join_pages: bool = False,
+        include_native: bool = True,
+        max_bytes: int = 4096,
+        now_iso: str | None = None,
+    ) -> str:
+        """Combine native recall with character-ranked active transcript passages.
+
+        Both lanes require explicit receipt admission and current source verification.
+        Supply receipt IDs in transcript order. Native evidence can use up to half the
+        byte budget. Set `include_native=False` to use character ranking alone.
+        """
+        from gluomem.search.transcript_passages import recall_passages
+        from gluomem.storage.scope import MemoryScope as _MemoryScope
+
+        def _op() -> str:
+            if not isinstance(scope, _MemoryScope):
+                raise ValueError("Transcript recall requires an explicit MemoryScope")
+
+            def native_recall() -> RecallResponse:
+                return self.recall(query, now_iso=now_iso, include_sources=True, scope=scope)
+
+            return recall_passages(
+                self.db.backend,
+                query,
+                tuple(source_event_row_ids),
+                scope=scope,
+                join_pages=join_pages,
+                max_bytes=max_bytes,
+                now_iso=now_iso,
+                native_recall=native_recall if include_native else None,
+            )
+
+        return self._call(_op)
+
+    def recall_semantic_transcript(
+        self,
+        query: str,
+        *,
+        semantic: SemanticTranscriptSearch,
+        source_event_row_ids: Sequence[int],
+        scope: MemoryScope,
+        join_pages: bool = False,
+        max_bytes: int = 4096,
+    ) -> str:
+        """Rank currently verified admitted transcript units with a local encoder.
+
+        Reuse the semantic search object to cache document embeddings across queries.
+        Source admission and visibility are checked on every read.
+        """
+        from gluomem.search.semantic_transcript import SemanticTranscriptSearch
+
+        def _op() -> str:
+            if not isinstance(semantic, SemanticTranscriptSearch):
+                raise ValueError("Supply a local SemanticTranscriptSearch instance")
+            return semantic.recall(
+                self.db.backend,
+                query,
+                tuple(source_event_row_ids),
+                scope=scope,
+                join_pages=join_pages,
+                max_bytes=max_bytes,
+            )
+
+        return self._call(_op)
+
+    def replace_transcript_index(
+        self, name: str, *, source_event_row_ids: Sequence[int], scope: MemoryScope
+    ) -> None:
+        """Build a persistent SQLite index of explicitly admitted active source events.
+
+        Pass source-event receipt IDs in transcript order. Events are indexed
+        independently, without joining page breaks. Pass an empty sequence to
+        delete the named projection, or rebuild it to admit new receipts.
+        """
+        from gluomem.search.transcript_index import replace_index
+
+        self._call(
+            lambda: replace_index(self.db.backend, name, tuple(source_event_row_ids), scope=scope)
+        )
+
+    def recall_indexed_transcript(
+        self, name: str, query: str, *, scope: MemoryScope, max_bytes: int = 4096
+    ) -> str:
+        """Rank indexed excerpts and verify their current scoped source provenance."""
+        from gluomem.search.transcript_index import recall_index
+
+        return self._call(
+            lambda: recall_index(self.db.backend, name, query, scope=scope, max_bytes=max_bytes)
+        )
+
+    def recall_evidence(
+        self,
+        query: str,
+        *,
+        subject: str | None = None,
+        fields: Sequence[str] = (),
+        include_history: bool = False,
+        max_bytes: int = 4096,
+        now_iso: str | None = None,
+        scope: Any = None,
+    ) -> EvidenceSelection:
+        """Recall scoped, verified passages under a UTF-8 byte budget.
+
+        Free-form active requests use the normal hybrid recall ranking and abstention.
+        Subject, field, or history requests use bounded verified source search.
+        A supplied ranking clock cannot revive evidence past its retention deadline.
+        """
+        from gluomem.context.evidence_selection import (
+            EvidenceCandidate,
+            evidence_terms,
+            pack_evidence,
+            select_evidence,
+        )
+        from gluomem.search.sources import find_verified_evidence
+        from gluomem.timeutil import now_utc_iso, utc_key
+
+        def _op() -> EvidenceSelection:
+            eff_scope = self._scope(scope)
+            if max_bytes < 0:
+                raise ValueError("max_bytes must be non-negative")
+            if not subject and not fields and not include_history:
+                recalled = self.recall(
+                    query, now_iso=now_iso, include_sources=True, scope=eff_scope
+                )
+                return pack_evidence(
+                    [
+                        EvidenceCandidate(hit.frame.id, source, event_time=hit.frame.event_time)
+                        for hit in recalled.hits
+                        for source in hit.sources
+                    ],
+                    max_bytes=max_bytes,
+                )
+            now_key = now_utc_iso()
+            if now_iso is not None:
+                now_key = max(now_key, utc_key(now_iso))
+            terms = evidence_terms(" ".join((*fields, query)))
+            subject_terms = evidence_terms(subject or "")
+            candidates = []
+            for historical in (False, True) if include_history else (False,):
+                witnesses = list(
+                    find_verified_evidence(
+                        self.db.backend,
+                        terms,
+                        subject_terms=subject_terms,
+                        scope=eff_scope,
+                        now_key=now_key,
+                        historical=historical,
+                    )
+                )
+                frames = self.store.get_frames({fid for fid, _ in witnesses}, scope=eff_scope)
+                for fid, source in witnesses:
+                    frame = frames.get(fid)
+                    if frame is None or frame.status != ("superseded" if historical else "active"):
+                        continue
+                    candidates.append(
+                        EvidenceCandidate(
+                            fid,
+                            source,
+                            event_time=frame.event_time,
+                            historical=historical,
+                            frame_text=frame.indexable_text,
+                        )
+                    )
+            return select_evidence(
+                query,
+                candidates,
+                subject=subject,
+                fields=fields,
+                include_history=include_history,
+                max_bytes=max_bytes,
             )
 
         return self._call(_op)
@@ -1331,18 +1564,28 @@ class EmbeddedMemoryClient:
         return self._call(_op)
 
     def correct_memory(
-        self, frame_id: int, new_content: str, *, scope: Any = None
+        self,
+        frame_id: int,
+        new_content: str,
+        *,
+        scope: Any = None,
+        retain_history: bool = False,
+        event_time: str | None = None,
     ) -> CorrectResponse:
         from gluomem.frames.lifecycle import correct_memory
         from gluomem.service.schemas import CorrectRequest
 
         def _op() -> CorrectResponse:
             eff_scope = self._scope(scope)
-            req = CorrectRequest.model_validate({"new_content": new_content})
+            req = CorrectRequest(
+                new_content=new_content, retain_history=retain_history, event_time=event_time
+            )
             result = correct_memory(
                 self.store,
                 frame_id,
                 req.new_content,
+                retain_history=req.retain_history,
+                event_time=req.event_time,
                 scope=eff_scope,
                 kg=self.kg,
                 cfg=self.cfg,
@@ -1357,13 +1600,15 @@ class EmbeddedMemoryClient:
 
         return self._call(_op)
 
-    def forget_memory(self, frame_id: int, *, scope: Any = None) -> ForgetResponse:
+    def forget_memory(
+        self, frame_id: int, *, scope: Any = None, version_only: bool = False
+    ) -> ForgetResponse:
         from gluomem.frames.lifecycle import forget_memory
 
         def _op() -> ForgetResponse:
             eff_scope = self._scope(scope)
             return ForgetResponse.model_validate(
-                forget_memory(self.store, frame_id, scope=eff_scope)
+                forget_memory(self.store, frame_id, scope=eff_scope, version_only=version_only)
             )
 
         return self._call(_op)
@@ -1522,6 +1767,7 @@ class EmbeddedMemoryClient:
         gop_id: str | None = None,
         source_ref: str | None = None,
         token_budget: int = 2000,
+        include_history: bool = False,
         scope: Any = None,
     ) -> ExpandedSourceResponse:
         # Lazy imports preserve light `gluomem.client` import boundary (no storage/numpy on import).
@@ -1536,6 +1782,7 @@ class EmbeddedMemoryClient:
                     "gop_id": gop_id,
                     "source_ref": source_ref,
                     "token_budget": token_budget,
+                    "include_history": include_history,
                 }
             )
             res = expand_memory_source(
@@ -1545,6 +1792,7 @@ class EmbeddedMemoryClient:
                 source_ref=req.source_ref,
                 scope=eff_scope,
                 token_budget=req.token_budget,
+                include_history=req.include_history,
             )
             raw_frames: list[Frame] = []
             seen_ids: set[int] = set()

@@ -7,6 +7,8 @@ import json
 import re
 from typing import TYPE_CHECKING, Any, Literal, assert_never
 
+from gluomem.client.models import RecallSourceModel
+from gluomem.search.sources import format_source_evidence
 from gluomem.storage.scope import DEFAULT_SCOPE, MemoryScope
 
 if TYPE_CHECKING:
@@ -70,13 +72,25 @@ def format_memory_context(hits: list[dict[str, Any]], *, max_chars: int = 8000) 
         if source:
             meta_parts.append(str(source))
         if event_time:
-            meta_parts.append(str(event_time))
+            meta_parts.append(f"event date {event_time}")
+        elif frame.get("created_at") and not any(
+            item.get("observed_at") for item in hit.get("sources", [])
+        ):
+            meta_parts.append(f"frame recorded {frame['created_at']}")
         line = f"- [{' | '.join(meta_parts)}] {content}"
         added = len(line) + (1 if len(lines) > 1 else 0)
         if used + added > max_chars:
             break
         lines.append(line)
         used += added
+        for source in hit.get("sources", []):
+            evidence = format_source_evidence(
+                RecallSourceModel.model_validate(source), event_time=event_time
+            )
+            added = len(evidence) + 3
+            if used + added <= max_chars:
+                lines.append(f"  {evidence}")
+                used += added
     if len(lines) == 1:
         return ""
     lines.append(footer)
@@ -110,7 +124,13 @@ def handle_recall_hook(
     scope = resolve_hook_scope(payload, default_scope=default_scope)
     eff_k = int(payload.get("k", k))
     eff_profile = str(payload.get("profile", profile))
-    resp = client.recall(query, k=eff_k, profile=eff_profile, scope=scope)
+    resp = client.recall(
+        query,
+        k=eff_k,
+        profile=eff_profile,
+        scope=scope,
+        include_sources=payload.get("include_sources") is True,
+    )
     dumped = resp.model_dump(mode="json")
     hits = [] if resp.abstained else list(dumped.get("hits", []))
     context_block = format_memory_context(hits)

@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
+from uuid import uuid4
 
 from gluomem.config.app_config import AppConfig
 from gluomem.frames.content_hash import content_hash, suppression_key
+from gluomem.frames.eligibility import is_recall_eligible
 from gluomem.frames.expiry import (
     SweepResult as SweepResult,
 )
+from gluomem.frames.expiry import episode_expiry
 from gluomem.frames.expiry import (
     sweep_expired_episodes as sweep_expired_episodes,
 )
@@ -24,6 +29,7 @@ from gluomem.frames.provenance import (
     ProvenanceRecord,
     TombstoneReason,
     get_frames_provenance,
+    is_suppressed_by_tombstone,
 )
 from gluomem.frames.review import list_review_queue
 from gluomem.frames.source_fences import lock_source
@@ -174,14 +180,71 @@ def _retire_orphaned_kg_for_frame(
     return orphan_eids, sorted(set(retired_rids))
 
 
+def _erase_source_turns(
+    backend: DatabaseBackend,
+    *,
+    scope: MemoryScope,
+    event: Any,
+    bindings: list[Any],
+) -> None:
+    """Erase bound turns, or the entire envelope when binding is ambiguous."""
+    event_row_id = int(event["id"])
+    payload = json.loads(str(event["payload_json"]))
+    messages = payload.get("messages", [])
+    message_ids = {row["message_id"] for row in bindings if row["span_verified"]}
+    selective = (
+        bool(message_ids)
+        and all(row["span_verified"] and row["message_id"] for row in bindings)
+        and all(sum(m["message_id"] == mid for m in messages) == 1 for mid in message_ids)
+    )
+    predicate = ""
+    params: list[Any] = [*scope.as_tuple(), event_row_id]
+    if selective:
+        for message in messages:
+            if message["message_id"] in message_ids:
+                message["content"] = ""
+        payload["content"] = None
+        if any(m["content"].strip() for m in messages):
+            payload.pop("_redacted", None)
+            redacted = json.dumps(payload, sort_keys=True, ensure_ascii=False)
+            payload["_redacted"] = hashlib.sha256(redacted.encode("utf-8")).hexdigest()
+            placeholders = ",".join("?" for _ in message_ids)
+            predicate = f" AND message_id IN ({placeholders})"
+            params.extend(sorted(message_ids))
+    if not predicate:
+        payload = {}
+    backend.execute(
+        f"UPDATE source_events SET payload_json = ? WHERE {scope_sql()} AND id = ?",
+        (json.dumps(payload, sort_keys=True, ensure_ascii=False), *scope.as_tuple(), event_row_id),
+    )
+    if backend.dialect == "sqlite":
+        backend.execute(
+            "DELETE FROM source_event_turns_fts WHERE rowid IN ("
+            f"SELECT id FROM source_event_turns WHERE {scope_sql()} "
+            f"AND source_event_id = ?{predicate})",
+            params,
+        )
+    backend.execute(
+        f"DELETE FROM source_event_turns WHERE {scope_sql()} AND source_event_id = ?{predicate}",
+        params,
+    )
+    backend.execute(
+        "UPDATE memory_provenance SET verbatim_span = NULL, span_start = NULL, "
+        f"span_end = NULL, span_verified = 0 WHERE {scope_sql()} AND source_event_id = ?"
+        f"{predicate}",
+        params,
+    )
+
+
 def _redact_payloads(
     store: FrameStore,
     frames: list[Frame],
     *,
     scope: MemoryScope,
     exclude_event_row_id: int | None = None,
+    preserve_source: bool = False,
 ) -> None:
-    """Redact affected envelopes while retaining their idempotency hashes."""
+    """Clear derived copies and, when withdrawing evidence, scrub its source turns."""
     if not frames:
         return
     backend = store._backend
@@ -204,7 +267,7 @@ def _redact_payloads(
         (*scope.as_tuple(), *gops),
     )
     event_sql = (
-        f"SELECT DISTINCT se.id, se.event_id, se.revision FROM source_events se "
+        f"SELECT DISTINCT se.id, se.event_id, se.revision, se.payload_json FROM source_events se "
         f"JOIN memory_provenance p ON p.source_event_id = se.id WHERE {scope_sql('se')} "
         f"AND p.frame_id IN ({ph})"
     )
@@ -213,25 +276,26 @@ def _redact_payloads(
         event_sql += " AND se.id != ?"
         event_params.append(exclude_event_row_id)
     events = backend.fetchall(event_sql, event_params)
-    if events:
+    if events and preserve_source:
+        # Retired evidence is historical. Keep it outside the live outbox.
+        from gluomem.write.outbox import scrub_event_outbox
+
+        for event in events:
+            scrub_event_outbox(backend, source_event_id=int(event["id"]), scope=scope)
+    elif events:
         event_ids = [int(r["id"]) for r in events]
         eph = ",".join("?" for _ in event_ids)
-        backend.execute(
-            f"UPDATE source_events SET payload_json = '{{}}' WHERE {scope_sql()} AND id IN ({eph})",
-            (*scope.as_tuple(), *event_ids),
-        )
-        if backend.dialect == "sqlite":
-            backend.execute(
-                "DELETE FROM source_event_turns_fts WHERE rowid IN ("
-                f"SELECT id FROM source_event_turns WHERE {scope_sql()} "
-                f"AND source_event_id IN ({eph})"
-                ")",
-                (*scope.as_tuple(), *event_ids),
+        bindings: dict[int, list[Any]] = {event_id: [] for event_id in event_ids}
+        for binding in backend.fetchall(
+            "SELECT source_event_id, message_id, span_verified FROM memory_provenance "
+            f"WHERE {scope_sql()} AND frame_id IN ({ph}) AND source_event_id IN ({eph})",
+            (*scope.as_tuple(), *ids, *event_ids),
+        ):
+            bindings[int(binding["source_event_id"])].append(binding)
+        for event in events:
+            _erase_source_turns(
+                backend, scope=scope, event=event, bindings=bindings[int(event["id"])]
             )
-        backend.execute(
-            f"DELETE FROM source_event_turns WHERE {scope_sql()} AND source_event_id IN ({eph})",
-            (*scope.as_tuple(), *event_ids),
-        )
     dedup_keys = {f"{r['event_id']}:{r['revision']}" for r in events}
 
     def contains_claim(value: Any) -> bool:
@@ -251,7 +315,7 @@ def _redact_payloads(
         if (
             str(row["dedup_key"]) in dedup_keys
             or payload.get("frame_id") in ids
-            or contains_claim(payload)
+            or (not preserve_source and contains_claim(payload))
         ):
             job_ids.append(int(row["id"]))
     if job_ids:
@@ -261,9 +325,12 @@ def _redact_payloads(
             f"{scope_sql()} AND id IN ({jph})",
             (*scope.as_tuple(), *job_ids),
         )
+    clear_binding = (
+        "" if preserve_source else ", span_start = NULL, span_end = NULL, span_verified = 0"
+    )
     backend.execute(
-        f"UPDATE memory_provenance SET verbatim_span = NULL WHERE {scope_sql()} AND "
-        f"frame_id IN ({ph})",
+        f"UPDATE memory_provenance SET verbatim_span = NULL{clear_binding} "
+        f"WHERE {scope_sql()} AND frame_id IN ({ph})",
         (*scope.as_tuple(), *ids),
     )
 
@@ -278,7 +345,10 @@ def _scrub_frames(
     source_ref: str | None = None,
     source_event_id: str | None = None,
     exclude_event_row_id: int | None = None,
+    preserve_source: bool = False,
 ) -> tuple[list[int], list[int]]:
+    if status == "forgotten":
+        frames = [frame for frame in frames if frame.status != "forgotten"]
     if not frames:
         return [], []
     now_s = now_utc_iso()
@@ -287,6 +357,7 @@ def _scrub_frames(
         frames,
         scope=scope,
         exclude_event_row_id=exclude_event_row_id,
+        preserve_source=preserve_source,
     )
     for frame in frames:
         store._backend.execute(
@@ -367,6 +438,7 @@ def supersede_frame_and_dependents(
     kg: KnowledgeGraph | None = None,
     exclude_event_row_id: int | None = None,
     operation: str = "supersede",
+    retain_history: bool = True,
 ) -> list[int]:
     """Supersede ``target_frame`` and all active/candidate dependent ``P``/``B`` refinements."""
     del kg  # _scrub_frames retires orphaned KG edges and entities directly via store._backend.
@@ -395,6 +467,7 @@ def supersede_frame_and_dependents(
         scope=eff_scope,
         status="superseded",
         exclude_event_row_id=exclude_event_row_id,
+        preserve_source=retain_history and all(is_recall_eligible(f) for f in to_supersede),
     )
     for old_frame in to_supersede:
         store._update(old_frame.id, eff_scope, superseded_by=new_frame_id)
@@ -402,15 +475,24 @@ def supersede_frame_and_dependents(
     return [f.id for f in to_supersede]
 
 
-def _forget_chain(store: FrameStore, frame_id: int, scope: MemoryScope) -> list[Frame]:
+def _forget_chain(
+    store: FrameStore, frame_id: int, scope: MemoryScope, *, version_only: bool = False
+) -> list[Frame]:
     store.get_frame(frame_id, scope=scope)
+    reach = "m.base_frame_id = a.id OR l.source_frame_id = a.id"
+    if version_only:
+        reach = (
+            "m.base_frame_id = a.id OR (l.source_frame_id = a.id "
+            "AND l.operation IN ('compaction_base', 'compaction_merge'))"
+        )
+    else:
+        reach = f"m.supersedes = a.id OR m.superseded_by = a.id OR {reach}"
     rows = store._backend.fetchall(
         f"WITH RECURSIVE affected(id) AS ("
         f"SELECT id FROM memory_frames WHERE id = ? AND {scope_sql()} UNION "
         "SELECT m.id FROM memory_frames m "
         "LEFT JOIN memory_frame_lineage l ON l.derived_frame_id = m.id "
-        "JOIN affected a ON (m.supersedes = a.id OR m.superseded_by = a.id "
-        f"OR m.base_frame_id = a.id OR l.source_frame_id = a.id) WHERE {scope_sql('m')}) "
+        f"JOIN affected a ON ({reach}) WHERE {scope_sql('m')}) "
         f"SELECT m.id FROM memory_frames m JOIN affected a ON m.id = a.id WHERE "
         f"{scope_sql('m')} ORDER BY m.id",
         (frame_id, *scope.as_tuple(), *scope.as_tuple(), *scope.as_tuple()),
@@ -418,6 +500,54 @@ def _forget_chain(store: FrameStore, frame_id: int, scope: MemoryScope) -> list[
     ids = [int(r["id"]) for r in rows]
     frames = store.get_frames(ids, scope=scope)
     return [frames[i] for i in ids]
+
+
+def _record_correction_source(store: FrameStore, frame: Frame) -> None:
+    # events imports lifecycle for consolidation.
+    from gluomem.write.events import (
+        SourceEvent,
+        _canonical_event_payload,
+        _direct_claims,
+        _insert_provenance,
+    )
+
+    ref = f"correction:{uuid4().hex}"
+    event = SourceEvent(
+        event_id=ref,
+        source_type="explicit_memory",
+        source_ref=ref,
+        scope=frame.scope,
+        content=frame.content,
+        kind=frame.kind,
+        pinned=frame.pinned,
+        created_at=frame.created_at,
+        event_time=frame.event_time,
+    )
+    payload_json, payload_hash = _canonical_event_payload(event)
+    event_row_id = store._backend.insert_returning_id(
+        "INSERT INTO source_events (tenant_id, principal_id, namespace, event_id, "
+        "revision, source_type, source_ref, payload_json, payload_hash, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            *frame.scope.as_tuple(),
+            event.event_id,
+            event.revision,
+            event.source_type,
+            event.source_ref,
+            payload_json,
+            payload_hash,
+            frame.created_at,
+        ),
+    )
+    _insert_provenance(
+        store._backend,
+        scope=frame.scope,
+        frame_id=frame.id,
+        event_row_id=event_row_id,
+        event=event,
+        claim=_direct_claims(event)[0],
+        now_s=frame.created_at,
+    )
 
 
 def correct_memory(
@@ -431,8 +561,9 @@ def correct_memory(
     scope: MemoryScope | None = None,
     created_at: str | None = None,
     event_time: str | None = None,
+    retain_history: bool = False,
 ) -> CorrectionResult:
-    """Replace an active/candidate value and scrub the superseded plaintext."""
+    """Replace a value, retaining the old source only for an explicit chronological change."""
     scope = resolve_scope(scope, default=store.scope)
     old = store.get_frame(frame_id, scope=scope)
     if old.status not in ("active", "candidate"):
@@ -455,13 +586,22 @@ def correct_memory(
         old = store.get_frame(frame_id, scope=scope)
         if old.status not in ("active", "candidate"):
             raise ValueError("Only active or candidate memories can be corrected")
+        if is_suppressed_by_tombstone(
+            store._backend,
+            scope=scope,
+            content_hash_val=content_hash(text),
+            suppression_key_val=suppression_key(text),
+        ):
+            raise ValueError("Correction is suppressed by a memory tombstone")
         replacement = store.create_i_frame(
             old.gop_id,
             text,
             importance=old.importance,
             source="user_stated",
             trust="trusted",
-            event_time=event_time or old.event_time,
+            # An edit may correct the original event. A transition describes
+            # a new event whose effective date must be established separately.
+            event_time=event_time if retain_history else event_time or old.event_time,
             created_at=created_at or now_utc_iso(),
             scope=scope,
             kind=old.kind,
@@ -472,6 +612,10 @@ def correct_memory(
             deduplicate=False,
             prepared=prepared,
         )
+        if old.pinned and old.expires_at is not None:
+            store._update(replacement.id, scope, expires_at=old.expires_at)
+            replacement = store.get_frame(replacement.id, scope=scope)
+        _record_correction_source(store, replacement)
         supersede_frame_and_dependents(
             store,
             old,
@@ -479,6 +623,7 @@ def correct_memory(
             scope=scope,
             kg=kg,
             operation="correct",
+            retain_history=retain_history,
         )
         if (
             kg is not None
@@ -499,6 +644,57 @@ def correct_memory(
     )
 
 
+def _check_version_withdrawal(store: FrameStore, frame: Frame, affected: list[Frame]) -> None:
+    """Detect a shared turn or an old literal statement repeated by a replacement."""
+    scope = frame.scope
+    erased_ids = {item.id for item in affected}
+    chain = [item for item in _forget_chain(store, frame.id, scope) if item.id not in erased_ids]
+    if not chain:
+        return
+    bindings = get_frames_provenance(
+        store._backend, [frame.id, *(item.id for item in chain)], scope=scope
+    )
+    replacements = [p for p in bindings if p.frame_id != frame.id]
+    excerpts = [item.content for item in chain]
+    backend = store._backend
+
+    def source_text(binding: ProvenanceRecord) -> str:
+        if binding.source_event_id is None:
+            return ""
+        row = backend.fetchone(
+            f"SELECT payload_json FROM source_events WHERE {scope_sql()} AND id = ?",
+            (*scope.as_tuple(), binding.source_event_id),
+        )
+        if row is None:
+            return ""
+        payload = json.loads(str(row["payload_json"]))
+        if binding.message_id is None:
+            return str(payload.get("content") or "")
+        messages = [
+            msg["content"]
+            for msg in payload.get("messages", [])
+            if msg["message_id"] == binding.message_id
+        ]
+        return messages[0] if len(messages) == 1 else ""
+
+    def normalized(text: str) -> str:
+        return " " + " ".join(re.findall(r"\w+", text.casefold())) + " "
+
+    excerpts.extend(source_text(binding) for binding in replacements)
+    normalized_replacements = [normalized(text) for text in excerpts]
+    for binding in (p for p in bindings if p.frame_id == frame.id):
+        shared_turn = binding.source_event_id is not None and any(
+            other.source_event_id == binding.source_event_id
+            and (not binding.span_verified or other.message_id == binding.message_id)
+            for other in replacements
+        )
+        original = source_text(binding)
+        quote = normalized(original[binding.span_start : binding.span_end])
+        repeats_withdrawn = quote.strip() and any(quote in text for text in normalized_replacements)
+        if shared_turn or repeats_withdrawn:
+            raise ValueError("Replacement repeats withdrawn evidence; forget the full chain")
+
+
 def forget_memory(
     store: FrameStore,
     frame_id: int,
@@ -506,13 +702,20 @@ def forget_memory(
     scope: MemoryScope | None = None,
     reason: TombstoneReason = "forgotten",
     source_ref: str | None = None,
+    version_only: bool = False,
 ) -> ForgetResult:
-    """Scrub the version chain, dependent frames and payloads, recording replay suppression."""
+    """Erase a version chain or one superseded version, with its derived frames and sources."""
     scope = resolve_scope(scope, default=store.scope)
-    frame = store.get_frame(frame_id, scope=scope)
     with store._backend.transaction():
         lock_scope_generation(store._backend, scope)
-        frames = _forget_chain(store, frame_id, scope)
+        frame = store.get_frame(frame_id, scope=scope)
+        if version_only and (
+            frame.status not in ("superseded", "forgotten") or frame.superseded_by is None
+        ):
+            raise ValueError("Version-only withdrawal requires a superseded memory")
+        frames = _forget_chain(store, frame_id, scope, version_only=version_only)
+        if version_only and frame.status == "superseded":
+            _check_version_withdrawal(store, frame, frames)
         eids, rids = _scrub_frames(
             store, frames, scope=scope, status="forgotten", reason=reason, source_ref=source_ref
         )
@@ -568,7 +771,8 @@ def forget_scope(
             eff_scope.as_tuple(),
         )
         backend.execute(
-            f"UPDATE memory_provenance SET verbatim_span = NULL WHERE {scope_sql()}",
+            "UPDATE memory_provenance SET verbatim_span = NULL, span_start = NULL, span_end = NULL "
+            f"WHERE {scope_sql()}",
             eff_scope.as_tuple(),
         )
         backend.execute(
@@ -603,6 +807,49 @@ def forget_scope(
     )
 
 
+def _restore_chat_retention(store: FrameStore, scope: MemoryScope, frame_id: int) -> None:
+    """Remove a source-bound pin while preserving independently supported retention."""
+    frame = store.get_frame(frame_id, scope=scope)
+    if not frame.pinned or frame.expires_at is None or frame.status not in ("active", "candidate"):
+        return
+    sources = store._backend.fetchall(
+        "SELECT p.source_type, e.payload_json, e.created_at FROM memory_provenance p "
+        "LEFT JOIN source_events e ON e.id = p.source_event_id "
+        f"WHERE {scope_sql('p')} AND p.frame_id = ?",
+        (*scope.as_tuple(), frame_id),
+    )
+    evidence = [
+        (row, json.loads(str(row["payload_json"])) if row["payload_json"] is not None else {})
+        for row in sources
+    ]
+    explicit = [payload for row, payload in evidence if row["source_type"] == "explicit_memory"]
+    if any(payload.get("pinned") is True for payload in explicit):
+        return
+    kind = frame.kind
+    deadline = frame.expires_at
+    if kind != "episode":
+        independently_durable = any(
+            row["source_type"] not in ("chat_turn", "explicit_memory")
+            or payload.get("kind") not in (None, "episode")
+            for row, payload in evidence
+        )
+        if independently_durable:
+            deadline = None
+        else:
+            kind = "episode"
+            anchors = [row["created_at"] for row, _ in evidence if row["created_at"] is not None]
+            if anchors:
+                deadline = episode_expiry(min(anchors, key=utc_key), store._lifecycle)
+    store._update(
+        frame_id,
+        scope,
+        pinned=0,
+        verified_by_user=int(bool(explicit)),
+        kind=kind,
+        expires_at=deadline,
+    )
+
+
 def retract_source(
     store: FrameStore, source_ref: str, *, scope: MemoryScope | None = None
 ) -> RetractSourceResult:
@@ -627,6 +874,19 @@ def retract_source(
             (*scope.as_tuple(), source_ref),
         )
         ids = [int(r["frame_id"]) for r in rows]
+        pin_sources = backend.fetchall(
+            "SELECT p.frame_id, e.payload_json FROM memory_provenance p "
+            "JOIN source_events e ON e.id = p.source_event_id "
+            f"WHERE {scope_sql('p')} AND p.source_ref = ? AND p.source_type = 'explicit_memory'",
+            (*scope.as_tuple(), source_ref),
+        )
+        removed_pins = {
+            int(row["frame_id"])
+            for row in pin_sources
+            if json.loads(str(row["payload_json"])).get("pinned") is True
+        }
+        if removed_pins:
+            lock_scope_generation(backend, scope)
         # Even corroborated frames can have a summary derived from the removed
         # source. Erase those summaries without erasing shared frame evidence.
         backend.execute(
@@ -692,6 +952,8 @@ def retract_source(
                 scope.as_tuple(),
             )
         }
+        for frame_id in sorted(removed_pins & retained):
+            _restore_chat_retention(store, scope, frame_id)
         forgotten = [i for i in ids if i not in retained]
         chains = {f.id: f for i in forgotten for f in _forget_chain(store, i, scope)}
         _scrub_frames(
@@ -821,6 +1083,8 @@ def export_memories(
                     "source_ref": p.source_ref,
                     "message_id": p.message_id,
                     "verbatim_span": p.verbatim_span,
+                    "span_start": p.span_start,
+                    "span_end": p.span_end,
                     "created_at": p.created_at,
                 }
                 for p in provs

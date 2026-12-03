@@ -37,7 +37,7 @@ def test_sqlite_v1_upgrade_preserves_data_and_backfills_old_retractions(tmp_path
         db = MindDB(path, dim=384)
         store = FrameStore(db, embedder=MockEmbedder(dim=384), chunking=cfg.chunking)
         try:
-            assert db.scalar("PRAGMA user_version") == SQLITE_SCHEMA_VERSION == 4
+            assert db.scalar("PRAGMA user_version") == SQLITE_SCHEMA_VERSION == 5
             assert store.get_frame(kept.id).content == "Keep indexed content"
             assert db.fts.search("indexed", 10) == [kept.id]
             assert kept.id in db.frame_vec.ids()
@@ -94,7 +94,7 @@ def test_sqlite_v2_to_v4_upgrade_adds_hardening_columns_outbox_and_phase2_tables
         db = MindDB(path, dim=384)
         store = FrameStore(db, embedder=MockEmbedder(dim=384), chunking=cfg.chunking)
         try:
-            assert db.scalar("PRAGMA user_version") == 4
+            assert db.scalar("PRAGMA user_version") == SQLITE_SCHEMA_VERSION
             assert store.get_frame(kept.id).content == "Existing v2 frame content"
             assert store.get_frame(kept.id).conflicts_with is None
             job_cols = {str(r["name"]) for r in db.fetchall("PRAGMA table_info(memory_jobs)")}
@@ -185,7 +185,7 @@ def test_sqlite_v3_to_v4_upgrade_preserves_data_and_adds_phase2_tables(tmp_path:
         db = MindDB(path, dim=384)
         store = FrameStore(db, embedder=MockEmbedder(dim=384), chunking=cfg.chunking)
         try:
-            assert db.scalar("PRAGMA user_version") == 4
+            assert db.scalar("PRAGMA user_version") == SQLITE_SCHEMA_VERSION
             assert store.get_frame(kept.id).content == "Existing v3 frame content"
             assert db.scalar("SELECT COUNT(*) FROM working_memory_states") == 0
             assert db.scalar("SELECT COUNT(*) FROM procedure_metadata") == 0
@@ -200,6 +200,31 @@ def test_sqlite_v3_to_v4_upgrade_preserves_data_and_adds_phase2_tables(tmp_path:
                 str(r["name"]) for r in db.fetchall("PRAGMA table_info(procedure_metadata)")
             }
             assert {"procedure_revision", "definition_hash"} <= proc_cols
+        finally:
+            db.close()
+
+
+def test_v4_upgrade_preserves_old_quote_without_guessing_offsets(tmp_path: Path, cfg):
+    path = tmp_path / "v4.mind"
+    db = MindDB(path, dim=384)
+    store = FrameStore(db, embedder=MockEmbedder(dim=384), chunking=cfg.chunking)
+    ingest_source_event(
+        SourceEvent(event_id="legacy", source_ref="fixture", content="Legacy quote"),
+        store=store,
+        cfg=cfg,
+    )
+    db.close()
+    with sqlite3.connect(path) as conn:
+        conn.execute("ALTER TABLE memory_provenance DROP COLUMN span_start")
+        conn.execute("ALTER TABLE memory_provenance DROP COLUMN span_end")
+        conn.execute("PRAGMA user_version=4")
+    for _ in range(2):
+        db = MindDB(path, dim=384)
+        try:
+            row = db.fetchone("SELECT verbatim_span, span_start, span_end FROM memory_provenance")
+            assert row is not None and row["verbatim_span"] == "Legacy quote"
+            assert row["span_start"] is None and row["span_end"] is None
+            assert db.scalar("PRAGMA user_version") == SQLITE_SCHEMA_VERSION
         finally:
             db.close()
 

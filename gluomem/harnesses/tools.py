@@ -59,6 +59,7 @@ class MemoryClientProtocol(Protocol):
         now_iso: str | None = None,
         kinds: Sequence[MemoryKind] | None = None,
         token_budget: int | None = None,
+        include_sources: bool = False,
         scope: Any = None,
     ) -> RecallResponse: ...
 
@@ -68,7 +69,9 @@ class MemoryClientProtocol(Protocol):
         self, frame_id: int, new_content: str, *, scope: Any = None
     ) -> CorrectResponse: ...
 
-    def forget_memory(self, frame_id: int, *, scope: Any = None) -> ForgetResponse: ...
+    def forget_memory(
+        self, frame_id: int, *, scope: Any = None, version_only: bool = False
+    ) -> ForgetResponse: ...
 
     def get_lineage(self, frame_id: int, *, scope: Any = None) -> list[MemoryFrameModel]: ...
 
@@ -115,6 +118,11 @@ TOOL_SPECS: tuple[dict[str, Any], ...] = (
                     "description": (
                         "Optional maximum token budget for packing complete memory hits."
                     ),
+                },
+                "include_sources": {
+                    "type": "boolean",
+                    "description": "Include verified supporting passages with source references.",
+                    "default": False,
                 },
             },
             "required": ["query"],
@@ -185,6 +193,10 @@ TOOL_SPECS: tuple[dict[str, Any], ...] = (
                 "frame_id": {
                     "type": "integer",
                     "description": "ID of the memory frame to forget.",
+                },
+                "version_only": {
+                    "type": "boolean",
+                    "description": "Erase just this superseded version and its dependencies.",
                 },
             },
             "required": ["frame_id"],
@@ -276,6 +288,13 @@ EXTENDED_TOOL_SPECS: tuple[dict[str, Any], ...] = (
                     "type": "integer",
                     "minimum": 1,
                     "description": "Optional memory frame ID to expand.",
+                },
+                "include_history": {
+                    "type": "boolean",
+                    "description": (
+                        "For a previous value, supply frame_id alone and request "
+                        "its verified historical sources."
+                    ),
                 },
                 "gop_id": {
                     "type": "string",
@@ -426,6 +445,7 @@ class MemoryToolPack:
         until: str | None = None,
         kinds: Sequence[MemoryKind] | None = None,
         token_budget: int | None = None,
+        include_sources: bool = False,
     ) -> dict[str, Any]:
         """Search scoped memory for relevant frames."""
         recall_kwargs: dict[str, Any] = {
@@ -439,6 +459,8 @@ class MemoryToolPack:
             recall_kwargs["kinds"] = list(kinds)
         if token_budget is not None:
             recall_kwargs["token_budget"] = token_budget
+        if include_sources:
+            recall_kwargs["include_sources"] = True
         resp = self._client.recall(query, **recall_kwargs)
         return resp.model_dump(mode="json")
 
@@ -498,17 +520,22 @@ class MemoryToolPack:
         frame_id: int,
         *,
         confirm: bool | None = None,
+        version_only: bool = False,
     ) -> dict[str, Any]:
         """Hard-delete a memory frame and record a replay-suppression tombstone."""
+        if not isinstance(version_only, bool):
+            raise ValueError("version_only must be a boolean")
         if self._require_forget_confirmation and confirm is not True:
             return {
                 "staged_for_confirmation": True,
                 "frame_id": frame_id,
+                **({"version_only": True} if version_only else {}),
                 "deleted": False,
             }
         resp = self._client.forget_memory(
             frame_id,
             scope=self._eff_scope(),
+            **({"version_only": True} if version_only else {}),
         )
         return resp.model_dump(mode="json")
 
@@ -560,6 +587,7 @@ class MemoryToolPack:
         gop_id: str | None = None,
         source_ref: str | None = None,
         token_budget: int = 2000,
+        include_history: bool = False,
     ) -> dict[str, Any]:
         """Expand L2 units, safe lineage, provenance, and non-retracted source turns."""
         client: Any = self._client
@@ -568,6 +596,7 @@ class MemoryToolPack:
             gop_id=gop_id,
             source_ref=source_ref,
             token_budget=token_budget,
+            **({"include_history": True} if include_history else {}),
             scope=self._eff_scope(),
         )
         return resp.model_dump(mode="json")
@@ -734,6 +763,7 @@ class MemoryToolPack:
                     until=parsed.get("until"),
                     kinds=list(raw_kinds) if raw_kinds is not None else None,
                     token_budget=int(raw_budget) if raw_budget is not None else None,
+                    include_sources=parsed.get("include_sources") is True,
                 )
             case "memory_remember":
                 return self.memory_remember(
@@ -753,7 +783,8 @@ class MemoryToolPack:
                 raw_confirm = parsed.get("confirm")
                 return self.memory_forget(
                     frame_id=int(parsed["frame_id"]),
-                    confirm=bool(raw_confirm) if raw_confirm is not None else None,
+                    confirm=raw_confirm is True,
+                    version_only=parsed.get("version_only", False),
                 )
             case "memory_inspect_provenance":
                 return self.memory_inspect_provenance(
@@ -776,6 +807,7 @@ class MemoryToolPack:
                     gop_id=parsed.get("gop_id"),
                     source_ref=parsed.get("source_ref"),
                     token_budget=int(parsed.get("token_budget", 2000)),
+                    include_history=parsed.get("include_history") is True,
                 )
             case "memory_working_state" if self._include_extended_tools:
                 return self.memory_working_state(

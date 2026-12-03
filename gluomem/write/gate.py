@@ -270,6 +270,7 @@ def admit(
     expires_at: str | None = None,
     pinned: bool = False,
     verified_by_user: bool = False,
+    preserve_episode_expiry: bool = False,
     scope_wide: bool = False,
     prepared: _PreparedIndex | None = None,
     verdict: ScanVerdict | None = None,
@@ -354,7 +355,9 @@ def admit(
                     status="active",
                     pinned=int(existing.pinned or pinned),
                     verified_by_user=int(existing.verified_by_user or verified_by_user),
-                    expires_at=None if pinned else existing.expires_at,
+                    expires_at=(
+                        None if pinned and not preserve_episode_expiry else existing.expires_at
+                    ),
                 )
                 bump_scope_generation(store._backend, s)
             return reuse_frame(existing, prepared=prepared)

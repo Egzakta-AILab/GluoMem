@@ -146,6 +146,7 @@ def review_memory(
                             frame.id,
                             scope=scope,
                             kg=kg,
+                            retain_history=False,
                         )
                         store._update(frame.id, scope, conflicts_with=None)
                     else:

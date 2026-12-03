@@ -53,6 +53,8 @@ class ProvenanceRecord:
     message_role: str | None = None
     observed_at: str | None = None
     span_verified: bool = False
+    span_start: int | None = None
+    span_end: int | None = None
 
 
 def is_suppressed_by_tombstone(
@@ -106,7 +108,7 @@ def get_frames_provenance(
     rows = backend.fetchall(
         "SELECT id, tenant_id, principal_id, namespace, frame_id, source_event_id, "
         "source_type, source_ref, message_id, verbatim_span, created_at, "
-        "message_role, observed_at, span_verified "
+        "message_role, observed_at, span_verified, span_start, span_end "
         "FROM memory_provenance "
         f"WHERE {scope_sql()} AND frame_id IN ({placeholders}) "
         "ORDER BY id ASC",
@@ -131,6 +133,8 @@ def get_frames_provenance(
             message_role=(str(r["message_role"]) if r["message_role"] is not None else None),
             observed_at=(str(r["observed_at"]) if r["observed_at"] is not None else None),
             span_verified=bool(r["span_verified"]),
+            span_start=r["span_start"],
+            span_end=r["span_end"],
         )
         for r in rows
     ]

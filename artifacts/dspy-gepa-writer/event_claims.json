@@ -1,0 +1,30 @@
+{
+  "demos": [],
+  "lm": null,
+  "metadata": {
+    "dependency_versions": {
+      "cloudpickle": "3.1",
+      "dspy": "3.4.1",
+      "python": "3.14"
+    }
+  },
+  "signature": {
+    "fields": [
+      {
+        "description": "${source_text}",
+        "prefix": "Source Text:"
+      },
+      {
+        "description": "${reference_date}",
+        "prefix": "Reference Date:"
+      },
+      {
+        "description": "${claims}",
+        "prefix": "Claims:"
+      }
+    ],
+    "instructions": "Extract memory-worthy claims from the source event using the existing typed output contract. Return an empty claims list when the source contains only greetings, pleasantries, acknowledgments, or transient small talk with no durable or otherwise consequential information.\n\nPreserve the source language and script in claim text and entity names; do not translate or transliterate them. Copy supporting verbatim spans exactly from the source message. Cite the complete sentence or connected passage needed to support each claim, including relevant coordinated clauses and qualifiers. Keep closely linked changes or contrasts together when splitting them would lose their relationship; otherwise extract atomic, self-contained claims.\n\nPreserve temporal qualifiers, conditions, scope, negation, uncertainty, and entity provenance. Resolve pronouns and ellipsis from the available context without adding unsupported facts. Distinguish past, current, planned, and merely possible states; do not represent a negated or hypothetical relation as an established positive fact. Extract typed entities and relations only as supported by the source, and classify each claim using the existing kinds.\n\nSet event_date only when a calendar date is explicitly stated or resolvable from the text and an available reference_date or message observed_at; otherwise use null. Do not invent date precision.\n\nThe participant identifies the speaker. Attribute statements about another person to their stated subject. Use assistant messages to resolve elliptical user replies, attributing user confirmations to the user message_id. Extract concrete assistant-originated recommendations or plans as attributed claims with the assistant message_id, but ignore assistant pleasantries and acknowledgments. Use message identifiers when available, and ensure each quoted span comes from the message to which it is attributed."
+  },
+  "traces": [],
+  "train": []
+}

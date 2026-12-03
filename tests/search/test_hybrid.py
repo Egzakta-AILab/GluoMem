@@ -15,6 +15,8 @@ from gluomem.frames.store import FrameStore
 from gluomem.kg.graph import KnowledgeGraph
 from gluomem.search.hybrid import HybridSearch, SearchResult
 from gluomem.storage.db import MindDB
+from gluomem.storage.scope import MemoryScope
+from gluomem.storage.sqlite_vec import SqliteVecStore
 
 RERANKER_MODEL = "cross-encoder/ms-marco-MiniLM-L-6-v2"
 _FIXED_NOW = datetime(2025, 1, 20, 10, 0, tzinfo=UTC)
@@ -103,6 +105,49 @@ def test_abstain_threshold_gate(tmp_path: Path, threshold: float, expect_abstain
         res = search.search("alpha beta", limit=10)
         assert res.abstained is expect_abstained
         assert bool(res.hits) is (not expect_abstained)
+    finally:
+        db.close()
+
+
+def test_event_window_filters_before_sqlite_lane_caps(tmp_path: Path) -> None:
+    cfg = _cfg(**{"search.lane_fetch_time_mult": 1})
+    db, store, search, _ = _build(tmp_path, cfg=cfg)
+    try:
+        query = "canal ferry"
+        outside = store.create_i_frame("reports", query + " %", event_time="2025-06-02")
+        store.create_i_frame("reports", query + " % unspecified date")
+        matching = store.create_i_frame(
+            "reports", "June canal ferry % tariff", event_time="2025-06-01T02:30:00+02:00"
+        )
+        store.create_i_frame(
+            "reports",
+            query + " % private ledger",
+            event_time="2025-06-01T00:30:00",
+            scope=MemoryScope(principal_id="other"),
+        )
+        instant = "2025-06-01T00:30:00Z"
+
+        assert search._fts_lane(query, 1, scope=search.scope) == [outside.id]
+        pool = search.candidates(
+            query, scope=search.scope, now=_FIXED_NOW, limit=1, since=instant, until=instant
+        )
+        [candidate] = pool.rows
+        assert candidate.frame.id == matching.id
+        assert candidate.fts_rank == candidate.vec_rank == 0
+        frame_vec = db.frame_vec
+        assert isinstance(frame_vec, SqliteVecStore)
+        assert (
+            frame_vec.search(
+                store.embedder.embed(query), 1, scope=search.scope, event_window=(instant, instant)
+            )[0][0]
+            == matching.id
+        )
+        assert search._fts_lane("%", 1, scope=search.scope, event_window=(instant, instant)) == [
+            matching.id
+        ]
+        [hit] = search.search("%", limit=1, since=instant, until=instant).hits
+        assert hit.frame.id == matching.id
+        assert not search.search(query, limit=1, until="2025-06-01").hits
     finally:
         db.close()
 

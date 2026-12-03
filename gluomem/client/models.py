@@ -47,6 +47,8 @@ class ProvenanceModel(_Resp):
     message_role: str | None = None
     observed_at: str | None = None
     span_verified: bool = False
+    span_start: int | None = None
+    span_end: int | None = None
 
 
 class MemoryFrameModel(_Resp):
@@ -85,6 +87,19 @@ class IngestEventResponse(_Resp):
     suppressed_hashes: list[str]
 
 
+class RecallSourceModel(_Resp):
+    event_id: str
+    revision: int
+    source_ref: str
+    message_id: str | None
+    message_role: str | None
+    observed_at: str | None
+    verbatim_span: str
+    span_start: int
+    span_end: int
+    participant_id: str | None = None
+
+
 class RecallHitModel(_Resp):
     frame: MemoryFrameModel
     rrf: float
@@ -92,6 +107,7 @@ class RecallHitModel(_Resp):
     fusion: float
     rerank: float | None
     final: float
+    sources: list[RecallSourceModel] = Field(default_factory=list)
 
 
 class RecallResponse(_Resp):

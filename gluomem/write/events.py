@@ -5,8 +5,9 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections import Counter
 from collections.abc import Callable, Collection, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Literal, assert_never
 
@@ -52,6 +53,7 @@ from gluomem.llm.fake import NullExtractors
 from gluomem.llm.outputs import (
     CognifyResult,
     ConsolidationDecision,
+    ExtractionLengthError,
     Extractors,
     KGEntity,
     KGRelation,
@@ -75,6 +77,7 @@ from gluomem.write.cognify import (
 from gluomem.write.gate import Scanner, make_scanner
 from gluomem.write.source_binding import (
     MessageSegment,
+    aligned_quote_start,
     map_frame_source,
     resolve_claim_provenance,
 )
@@ -177,6 +180,7 @@ class SourceEventMessage(BaseModel):
     role: str = "user"
     content: str
     timestamp: str | None = None
+    participant_id: str | None = Field(default=None, min_length=1, max_length=256)
 
 
 class SourceEvent(BaseModel):
@@ -217,6 +221,8 @@ class ExtractedClaim:
     observed_at: str | None = None
     span_verified: bool = False
     frame_source: FrameSource | None = None
+    span_start: int | None = None
+    span_end: int | None = None
 
 
 @dataclass(slots=True)
@@ -232,36 +238,43 @@ class IngestEventResult:
     suppressed_hashes: list[str] = field(default_factory=list)
 
 
-def _direct_claims(event: SourceEvent) -> list[ExtractedClaim]:
+def _direct_claims(event: SourceEvent, *, user_turns_only: bool = False) -> list[ExtractedClaim]:
     """Direct claim pass-through when kind is explicitly provided or no extractor is active."""
-    effective_kind: MemoryKind = event.kind or "fact"
+    effective_kind: MemoryKind = event.kind or ("episode" if user_turns_only else "fact")
     default_source = _SOURCE_TYPE_TO_FRAME_SOURCE[event.source_type]
     claims: list[ExtractedClaim] = []
     if event.messages:
+        allowed_roles = ("user",) if user_turns_only else ("user", "system", "tool")
         for msg in event.messages:
-            if msg.role not in ("user", "system", "tool"):
+            role = msg.role.strip().lower() if user_turns_only else msg.role
+            if role not in allowed_roles:
                 continue
             raw = msg.content.strip()
             if not raw:
                 continue
-            obs_raw = msg.timestamp or event.event_time or event.created_at
+            obs_raw = msg.timestamp or (event.event_time if user_turns_only else None)
+            obs_raw = obs_raw or event.created_at
             claims.append(
                 ExtractedClaim(
                     content=raw,
                     message_id=msg.message_id,
                     kind=effective_kind,
                     confidence=float(event.confidence),
-                    event_time=msg.timestamp or event.event_time,
+                    event_time=(msg.timestamp or event.event_time)
+                    if user_turns_only
+                    else event.event_time,
                     verbatim_span=raw,
                     message_role=msg.role,
                     observed_at=to_storage(obs_raw) if obs_raw is not None else None,
                     span_verified=True,
-                    frame_source=map_frame_source(event.source_type, msg.role, default_source),
+                    frame_source=map_frame_source(event.source_type, role, default_source),
+                    span_start=len(msg.content) - len(msg.content.lstrip()),
+                    span_end=len(msg.content.rstrip()),
                 )
             )
     elif event.content and event.content.strip():
         raw = event.content.strip()
-        obs_raw = event.event_time or event.created_at
+        obs_raw = (event.event_time if user_turns_only else None) or event.created_at
         claims.append(
             ExtractedClaim(
                 content=raw,
@@ -274,6 +287,8 @@ def _direct_claims(event: SourceEvent) -> list[ExtractedClaim]:
                 observed_at=to_storage(obs_raw) if obs_raw is not None else None,
                 span_verified=True,
                 frame_source=default_source,
+                span_start=len(event.content) - len(event.content.lstrip()),
+                span_end=len(event.content.rstrip()),
             )
         )
     return claims
@@ -297,6 +312,15 @@ def _format_event_source(event: SourceEvent) -> tuple[str, dict[str, str | None]
             all_mids.append(msg.message_id)
             if msg.role != "assistant":
                 non_assistant_mids.append(msg.message_id)
+            labels = []
+            if msg.participant_id is not None:
+                labels.append(f"participant={json.dumps(msg.participant_id, ensure_ascii=False)}")
+            if msg.timestamp:
+                labels.append(f"observed_at={json.dumps(msg.timestamp)}")
+            if labels:
+                lines.append(
+                    f"Message metadata for {json.dumps(msg.message_id)}: {', '.join(labels)}"
+                )
             lines.append(f"[{msg.message_id}] {msg.role}: {raw}")
         if len(non_assistant_mids) == 1:
             default_mid = non_assistant_mids[0]
@@ -334,19 +358,45 @@ def _message_segments(event: SourceEvent) -> list[MessageSegment]:
     return segments
 
 
+def _is_source_first_pin(event: SourceEvent, cfg: AppConfig) -> bool:
+    return (
+        cfg.write.source_first
+        and event.source_type == "explicit_memory"
+        and event.kind is not None
+        and event.pinned
+        and not event.require_review
+        and event.content is not None
+        and not event.messages
+    )
+
+
 def extract_event_claims_from_envelope(
     event: SourceEvent,
     *,
     extractors: Extractors | None = None,
+    source_first: bool = False,
 ) -> list[ExtractedClaim]:
-    """Extract atomic claims from a SourceEvent using single-pass Extractors when configured."""
-    active_ext = _active_extractors(extractors)
+    """Extract claims with quote positions relative to the original source."""
+    if source_first and event.source_type == "chat_turn":
+        claims = _direct_claims(event, user_turns_only=True)
+    else:
+        claims = _extract_event_claims(event, _active_extractors(extractors))
+    id_counts = Counter(msg.message_id for msg in event.messages)
+    if any(count > 1 for count in id_counts.values()):
+        return [
+            replace(claim, span_start=None, span_end=None)
+            if claim.message_id is not None and id_counts[claim.message_id] > 1
+            else claim
+            for claim in claims
+        ]
+    return claims
+
+
+def _extract_event_claims(
+    event: SourceEvent, active_ext: Extractors | None
+) -> list[ExtractedClaim]:
     if (event.source_type == "explicit_memory" and event.kind is not None) or active_ext is None:
         return _direct_claims(event)
-
-    source_text, _msg_timestamps, default_mid = _format_event_source(event)
-    if not source_text:
-        return []
 
     ref_iso = event.event_time or event.created_at
     ref_dt = None
@@ -356,8 +406,90 @@ def extract_event_claims_from_envelope(
         except ValueError:
             ref_dt = None
 
-    specs = active_ext.extract_event_claims(source_text, reference_date=ref_dt)
-    return _bind_claim_specs(event, specs, default_mid=default_mid)
+    def extract(
+        part: SourceEvent, offsets: dict[str | None, int], depth: int
+    ) -> list[ExtractedClaim]:
+        source, _, default_mid = _format_event_source(part)
+        if not source:
+            return []
+        try:
+            specs = active_ext.extract_event_claims(source, reference_date=ref_dt)
+        except ExtractionLengthError:
+            # Bound the fan-out even if the provider always reports length.
+            halves = _bisect_source(part) if depth < 4 else []
+            if not halves:
+                raise
+        else:
+            return _bind_claim_specs(part, specs, default_mid=default_mid, offsets=offsets)
+
+        claims: list[ExtractedClaim] = []
+        for child, mid, shift in halves:
+            child_offsets = offsets if not shift else {**offsets, mid: offsets.get(mid, 0) + shift}
+            claims.extend(extract(child, child_offsets, depth + 1))
+        return claims
+
+    return extract(event, {}, 0)
+
+
+def _bisect_source(event: SourceEvent) -> list[tuple[SourceEvent, str | None, int]]:
+    """Make ordered extraction views without changing message IDs or splitting a word."""
+    messages = [
+        m
+        for m in event.messages
+        if m.role in ("user", "assistant", "system", "tool") and m.content.strip()
+    ]
+    texts = [m.content for m in messages] if messages else [event.content or ""]
+    total = sum(map(len, texts))
+    middle = total // 2
+    start = 0
+    boundaries = []
+    for text in texts[:-1]:
+        start += len(text)
+        boundaries.append(start)
+    turn = min(range(len(boundaries)), key=lambda i: abs(boundaries[i] - middle), default=None)
+    if turn is not None and abs(boundaries[turn] - middle) <= total // 4:
+        cut = turn + 1
+    else:
+        i = sum(end < middle for end in boundaries)
+        text = texts[i]
+        pivot = middle - (boundaries[i - 1] if i else 0)
+        lo, hi = len(text) - len(text.lstrip()), len(text.rstrip())
+        # Prefer paragraph/sentence boundaries near the midpoint, then any whitespace.
+        for pattern in (r"\n\s*\n|(?<=[.!?])\s+", r"\s+"):
+            cuts = (
+                m.end()
+                for m in re.finditer(pattern, text)
+                if lo < m.end() < hi and abs(m.end() - pivot) <= total // 4
+            )
+            pos = min(cuts, key=lambda p: abs(p - pivot), default=None)
+            if pos is not None:
+                if not messages:
+                    return [
+                        (event.model_copy(update={"content": text[:pos]}), None, 0),
+                        (event.model_copy(update={"content": text[pos:]}), None, pos),
+                    ]
+                msg = messages[i]
+                left = [*messages[:i], msg.model_copy(update={"content": text[:pos]})]
+                right = [msg.model_copy(update={"content": text[pos:]}), *messages[i + 1 :]]
+                return [
+                    (
+                        event.model_copy(update={"messages": left, "content": None}),
+                        msg.message_id,
+                        0,
+                    ),
+                    (
+                        event.model_copy(update={"messages": right, "content": None}),
+                        msg.message_id,
+                        pos,
+                    ),
+                ]
+        if turn is None:
+            return []
+        cut = turn + 1
+    return [
+        (event.model_copy(update={"messages": group, "content": None}), None, 0)
+        for group in (messages[:cut], messages[cut:])
+    ]
 
 
 def _bind_claim_specs(
@@ -365,10 +497,12 @@ def _bind_claim_specs(
     specs: Sequence[Any],
     *,
     default_mid: str | None = None,
+    offsets: Mapping[str | None, int],
 ) -> list[ExtractedClaim]:
     """Bind raw ``ExtractedClaimSpec`` outputs to verified provenance on ``event``."""
     default_source = _SOURCE_TYPE_TO_FRAME_SOURCE[event.source_type]
     segments = _message_segments(event)
+    sources = {m.message_id: m.content for m in event.messages}
     event_time_iso = to_storage(event.event_time) if event.event_time is not None else None
     created_at_iso = to_storage(event.created_at) if event.created_at is not None else None
     claims: list[ExtractedClaim] = []
@@ -389,6 +523,18 @@ def _bind_claim_specs(
             event_created_at=created_at_iso,
             default_mid=default_mid,
         )
+        original = (
+            sources.get(bound.message_id)
+            if bound.message_id is not None
+            else (event.content if not event.messages else None)
+        )
+        start = (
+            aligned_quote_start(original, bound.verbatim_span)
+            if original and bound.span_verified
+            else None
+        )
+        if start is not None:
+            start += offsets.get(bound.message_id, 0)
         claims.append(
             ExtractedClaim(
                 content=text,
@@ -403,6 +549,8 @@ def _bind_claim_specs(
                 observed_at=bound.observed_at,
                 span_verified=bound.span_verified,
                 frame_source=bound.frame_source,
+                span_start=start,
+                span_end=start + len(bound.verbatim_span) if start is not None else None,
             )
         )
     return claims
@@ -596,7 +744,10 @@ def _canonical_event_payload(event: SourceEvent) -> tuple[str, str]:
         "source_type": event.source_type,
         "source_ref": event.source_ref,
         "scope": event.scope.as_dict() if event.scope is not None else None,
-        "messages": [m.model_dump() for m in event.messages],
+        "messages": [
+            m.model_dump(exclude={"participant_id"} if m.participant_id is None else set())
+            for m in event.messages
+        ],
         "content": event.content,
         "kind": event.kind,
         "confidence": event.confidence,
@@ -655,7 +806,7 @@ class PreparedSourceEvent:
     verdicts: list[Any] = field(default_factory=list)
     cognified: list[CognifyResult | None] = field(default_factory=list)
     decisions: list[ConsolidationDecision] = field(default_factory=list)
-    early_duplicate: IngestEventResult | None = None
+    early_duplicate: bool = False
     allowed_candidate_ids: list[frozenset[int]] = field(default_factory=list)
 
 
@@ -681,13 +832,16 @@ def _duplicate_result(
     )
     ids = [int(r["frame_id"]) for r in rows]
     frames = store.get_frames(ids, scope=scope)
+    receipt_frames = [
+        frames[i] for i in ids if i in frames and frames[i].status in ("active", "candidate")
+    ]
     return IngestEventResult(
         row_id,
         event.event_id,
         event.revision,
         True,
-        [frames[i] for i in ids if i in frames and frames[i].status in ("active", "candidate")],
-        get_frames_provenance(backend, ids, scope=scope),
+        receipt_frames,
+        get_frames_provenance(backend, [frame.id for frame in receipt_frames], scope=scope),
     )
 
 
@@ -733,22 +887,22 @@ def prepare_source_event(
                 eff_cfg=eff_cfg,
                 scanner=eff_scanner,
                 frame_source=frame_source,
-                early_duplicate=_duplicate_result(
-                    existing,
-                    event=scoped_event,
-                    scope=scope,
-                    payload_hash=payload_hash,
-                    store=store,
-                ),
+                early_duplicate=True,
             )
 
     if on_progress is not None:
         on_progress()
-    active_ext = _active_extractors(extractors)
+    source_first = eff_cfg.write.source_first and scoped_event.source_type == "chat_turn"
+    confirmed_pin = _is_source_first_pin(scoped_event, eff_cfg)
+    # A confirmed pin must reach the write gate, which promotes an exact match.
+    # Semantic consolidation can otherwise turn it into a NOOP before promotion.
+    active_ext = None if source_first or confirmed_pin else _active_extractors(extractors)
     if pre_extracted_claims is not None:
         claims = list(pre_extracted_claims)
     else:
-        claims = extract_event_claims_from_envelope(scoped_event, extractors=active_ext)
+        claims = extract_event_claims_from_envelope(
+            scoped_event, extractors=active_ext, source_first=source_first
+        )
     prepared = [store._prepare_index(claim.content) for claim in claims]
     verdicts = [
         eff_scanner.scan(claim.content, context=claim.frame_source or frame_source)
@@ -849,8 +1003,9 @@ def _insert_provenance(
     backend.execute(
         "INSERT INTO memory_provenance (tenant_id, principal_id, namespace, "
         "frame_id, source_event_id, source_type, source_ref, message_id, "
-        "verbatim_span, created_at, message_role, observed_at, span_verified) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "verbatim_span, created_at, message_role, observed_at, span_verified, "
+        "span_start, span_end) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             *scope.as_tuple(),
             frame_id,
@@ -863,6 +1018,8 @@ def _insert_provenance(
             claim.message_role,
             claim.observed_at,
             int(claim.span_verified),
+            claim.span_start,
+            claim.span_end,
         ),
     )
 
@@ -953,6 +1110,7 @@ def commit_source_event(
     eff_cfg = prepared_event.eff_cfg
     scanner = prepared_event.scanner
     default_frame_source = prepared_event.frame_source
+    confirmed_pin = _is_source_first_pin(event, eff_cfg)
     claims = prepared_event.claims
     prepared = prepared_event.prepared
     verdicts = prepared_event.verdicts
@@ -969,10 +1127,15 @@ def commit_source_event(
     untrusted_sources = set(eff_cfg.safety.untrusted_sources)
     with backend.transaction():
         assert_source_not_retracted(backend, scope, event.source_ref, lock=True)
-        if prepared_event.early_duplicate is not None:
+        if prepared_event.early_duplicate:
             if write_guard is not None:
                 write_guard()
-            return prepared_event.early_duplicate
+            # A correction or withdrawal may have committed since preparation.
+            existing = backend.fetchone(lookup_sql, lookup_params)
+            assert existing is not None
+            return _duplicate_result(
+                existing, event=event, scope=scope, payload_hash=payload_hash, store=store
+            )
         row = backend.fetchone(
             "INSERT INTO source_events (tenant_id, principal_id, namespace, event_id, "
             "revision, source_type, "
@@ -1214,6 +1377,7 @@ def commit_source_event(
                 else None,
                 pinned=event.pinned,
                 verified_by_user=event.source_type == "explicit_memory",
+                preserve_episode_expiry=confirmed_pin,
                 scope_wide=True,
                 prepared=index,
                 verdict=verdict,
@@ -1225,6 +1389,11 @@ def commit_source_event(
             frame = admitted.frame
             if frame.trust == "quarantined":
                 had_rejected_or_quarantined = True
+            elif confirmed_pin and not admitted.deduped and frame.pinned:
+                # While pinned this deadline is dormant. It distinguishes
+                # source-bound retention from an independent manual pin.
+                store._update(frame.id, scope, expires_at=episode_expiry(now_s, eff_cfg.lifecycle))
+                frame = store.get_frame(frame.id, scope=scope)
             batch_frame_ids[-(idx + 1)] = frame.id
 
             if (

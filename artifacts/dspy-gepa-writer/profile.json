@@ -1,0 +1,16 @@
+{
+  "write.extraction_backend": "dspy",
+  "dspy.model": "deepseek-flash",
+  "models.deepseek-flash.provider_model": "openrouter/deepseek/deepseek-v4.1-flash-1017",
+  "models.deepseek-flash.cost_per_1k_in": 0.0003,
+  "models.deepseek-flash.cost_per_1k_out": 0.0012,
+  "dspy.adapter": "json",
+  "dspy.artifacts.dir": "artifacts/dspy-gepa-writer",
+  "dspy.artifacts.require": true,
+  "dspy.artifacts.pins.event_claims": "7e010b20243bfbb8eb5a39d305bfc0947fd855f61b91bf31be007da4a7e64216",
+  "dspy.artifacts.pins.consolidate": "c6559a3517eed808a5a705fa1a94eb7d007bfb3299615ab4a3e106a0167a5001",
+  "dspy.tasks.event_claims.temperature": 0.0,
+  "dspy.tasks.event_claims.max_tokens": 4096,
+  "dspy.tasks.consolidate.temperature": 0.0,
+  "dspy.tasks.consolidate.max_tokens": 4096
+}
