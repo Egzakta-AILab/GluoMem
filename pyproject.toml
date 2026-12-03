@@ -110,6 +110,8 @@ replace-imports-with-any = [
     "sentence_transformers.*",
     "sqlalchemy",
     "sqlalchemy.*",
+    "torch",
+    "transformers",
     "uvicorn",
     "uvicorn.*",
 ]

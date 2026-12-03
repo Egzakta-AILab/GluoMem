@@ -152,6 +152,17 @@ def test_event_window_filters_before_sqlite_lane_caps(tmp_path: Path) -> None:
         db.close()
 
 
+def test_fts_prefers_strict_matches_without_backfilling_partial_results(tmp_path: Path) -> None:
+    db, store, search, _ = _build(tmp_path)
+    try:
+        strict = store.create_i_frame("reports", "albatross lighthouse expedition")
+        store.create_i_frame("reports", "albatross migration report")
+
+        assert search._fts_lane("albatross lighthouse", 5, scope=search.scope) == [strict.id]
+    finally:
+        db.close()
+
+
 def test_event_time_filter_and_utc_normalization(tmp_path: Path) -> None:
     cfg = _cfg(**{"search.rerank.enabled": False, "search.abstain.enabled": False})
     db, store, search, _ = _build(tmp_path, cfg=cfg)

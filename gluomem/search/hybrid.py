@@ -556,7 +556,7 @@ class HybridSearch:
         strict_ids = search(
             sanitized, fetch, scope=s, now_iso=now_iso, match_any=False, kinds=kinds
         )
-        if self._cfg.search.fts_or_fallback and len(strict_ids) < fetch:
+        if self._cfg.search.fts_or_fallback and not strict_ids:
             raw_tokens = sanitized.split()
             if len(raw_tokens) >= 2:
                 meaningful = [
