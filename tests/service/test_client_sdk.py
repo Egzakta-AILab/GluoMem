@@ -220,7 +220,13 @@ def test_recall_finds_partial_match_source_alongside_an_exact_match(
             # Keep semantic recall from masking a lexical lane miss.
             return np.full(self.dim, float(text == evidence), np.float32)
 
-    cfg = cfg.with_overrides({"search.lane_fetch_mult": 1, "search.kg_bridge_expansion": False})
+    cfg = cfg.with_overrides(
+        {
+            "search.lane_fetch_mult": 1,
+            "search.kg_bridge_expansion": False,
+            "search.fts_or_fill_partial_results": True,
+        }
+    )
     store = FrameStore(mind_db, embedder=ExactTextEmbedder(), chunking=cfg.chunking)
     with EmbeddedMemoryClient(mind_db, store, cfg=cfg, extractors=None) as client:
         for event_id, content in [

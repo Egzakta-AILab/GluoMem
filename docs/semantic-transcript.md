@@ -1,5 +1,7 @@
 # Local semantic transcript recall
 
+For ordinary native recall, the keyword lane first looks for matches containing all search terms. If that search returns no hits, it can fall back to matching any term. Set `search.fts_or_fill_partial_results=true` to include partial keyword matches when strict results leave room in the candidate list. This setting applies to native search. The two transcript methods below rank their admitted source passages independently.
+
 The embedded SQLite client can rank verified transcript excerpts with a local embedding model and lexical matching. Install the package's `embeddings` extra and supply a local model snapshot supported by your Transformers version. Keep one search object per model for repeated queries. The example below uses the role prompts tested with `google/embeddinggemma-2` at revision `914f7f89142e33e77833254d9c9b90c3cef7303b`.
 
 ```python

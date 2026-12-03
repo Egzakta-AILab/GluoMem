@@ -232,6 +232,7 @@ class SearchConfig(BaseModel):
     lane_fetch_mult: int = 2
     lane_fetch_time_mult: int = 10
     fts_or_fallback: bool = True
+    fts_or_fill_partial_results: bool = False
     source_lexical_enabled: bool = False
     kg_bridge_expansion: bool = True
     rerank: RerankConfig = Field(default_factory=RerankConfig)
