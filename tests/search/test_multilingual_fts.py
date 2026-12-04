@@ -268,3 +268,33 @@ def test_postgres_match_any_uses_only_the_folded_or_query() -> None:
     assert "plainto_tsquery" not in sql
     assert params[0] == fold_query_text("trezor beograd", match_any=True)
     assert " | " in params[0]
+
+
+def test_cross_language_question_reaches_english_claims_only_through_or_fallback(
+    tmp_path: Path,
+) -> None:
+    """A Serbian question against claims the writer stored in English.
+
+    No question word appears in the claim except the identifier, so the strict AND query
+    returns nothing and the lexical lane depends entirely on ``search.fts_or_fallback``. In
+    MemoryBench-KVARK (Serbian notes and questions, English claims) strict AND returned no
+    frames for every one of 5,281 questions.
+    """
+    base = {"search.rerank.enabled": False, "search.abstain.enabled": False}
+    with MindDB(tmp_path / "cross.mind", dim=16) as db:
+        store = FrameStore(db, embedder=MockEmbedder(dim=16))
+        target = store.create_i_frame("g1", "The budget of project P-014 is 120000 EUR.")
+        other = store.create_i_frame("g2", "The status of project P-022 is active.")
+        store.create_i_frame("g3", "Vendor V-007 delivered the hardware.")
+        query = "Koliki je budžet projekta P-014 danas?"
+
+        fallback = HybridSearch(
+            db, store, load_config().with_overrides(base), embedder=store.embedder
+        )
+        hits = fallback._fts_lane(query, lane_fetch=10, scope=fallback.scope)
+        assert hits and hits[0] == target.id
+        assert other.id not in hits
+
+        strict_cfg = load_config().with_overrides({**base, "search.fts_or_fallback": False})
+        strict = HybridSearch(db, store, strict_cfg, embedder=store.embedder)
+        assert strict._fts_lane(query, lane_fetch=10, scope=strict.scope) == []
