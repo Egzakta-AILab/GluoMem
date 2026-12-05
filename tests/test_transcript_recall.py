@@ -4,6 +4,7 @@ from pathlib import Path
 import pytest
 
 from gluomem.client.sdk import EmbeddedMemoryClient, GluoMemApiError
+from gluomem.harnesses.tools import MemoryToolPack
 from gluomem.storage.scope import MemoryScope
 
 
@@ -86,6 +87,65 @@ def test_new_revision_and_withdrawal_break_page_join(transcript_client):
     client.retract_source("two:r2", scope=scope)
     assert not read("microfilm", [input_ids[0], new_middle.source_event_row_id])
     assert read("micro", budget=5) == ""
+
+
+def test_dual_loop_native_span_offsets_and_current_revision(transcript_client):
+    client = transcript_client
+    scope = MemoryScope("team", "reader", "handoff")
+    foreign = MemoryScope("team", "reader", "other")
+    original = "  Željka је примила мапу 🗺️. " * 18
+    written = _ingest(client, scope, "map", original)
+    _ingest(client, foreign, "map", "Željka PRIVATNO")
+    _ingest(client, scope, "draft", "Željka NEODOBRENO", require_review=True)
+    packet = client.recall_dual_loop("Željka", scope=scope, max_bytes=128)
+    assert 0 < packet.bytes_used == len(packet.packet.encode()) <= 128
+    assert len(packet.citations) == 1
+    cite = packet.citations[0]
+    assert (cite.frame_id, cite.event_id, cite.revision, cite.message_id) == (
+        written.frames[0].id,
+        "map",
+        1,
+        "map",
+    )
+    assert (
+        packet.packet[cite.packet_start : cite.packet_end]
+        == original[cite.span_start : cite.span_end]
+    )
+    assert "PRIVATNO" not in packet.packet and "NEODOBRENO" not in packet.packet
+    _ingest(client, scope, "map", "Željka је примила кључ.", revision=2)
+    updated = client.recall_dual_loop("Željka", scope=scope, max_bytes=128)
+    assert "кључ" in updated.packet and "мапу" not in updated.packet
+    assert {c.revision for c in updated.citations} == {2}
+    client.retract_source("map:r2", scope=scope)
+    assert not client.recall_dual_loop("Željka", scope=scope).citations
+
+
+def test_dual_loop_preserves_distinct_speakers_of_identical_words(transcript_client):
+    client = transcript_client
+    words = "Прихватам предлог."
+    client.ingest_event(
+        event_id="decision",
+        source_ref="minutes",
+        messages=[
+            {"message_id": name, "role": "user", "participant_id": name, "content": words}
+            for name in ("Мина", "Лука")
+        ],
+    )
+    result = client.recall_dual_loop("предлог")
+    assert {(c.message_id, c.participant_id) for c in result.citations} == {
+        ("Мина", "Мина"),
+        ("Лука", "Лука"),
+    }
+    assert all(result.packet[c.packet_start : c.packet_end] == words for c in result.citations)
+    pack = MemoryToolPack(client, default_scope=client.store.scope, include_extended_tools=True)
+    compact = pack.dispatch("memory_recall_transcript", {"query": "предлог", "detail": "compact"})
+    assert compact["packet"] == result.packet
+    assert [
+        (c["frame_id"], c["event_id"], c["revision"], c["packet_start"], c["packet_end"])
+        for c in compact["citations"]
+    ] == [
+        (c.frame_id, c.event_id, c.revision, c.packet_start, c.packet_end) for c in result.citations
+    ]
 
 
 def test_utf8_cap_and_explicit_scope(transcript_client):

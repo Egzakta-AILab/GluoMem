@@ -234,3 +234,17 @@ class TranscriptRecallRequest(_Req):
     include_profile: bool = True
     obs_fraction: float = Field(default=0.55, ge=0.0, le=1.0)
     include_superseded: bool = False
+    source_limit: int | None = Field(default=None, ge=1, le=32, strict=True)
+    include_candidates: bool = False
+    exclude_event_ids: list[str] | None = Field(default=None, max_length=64)
+    only_event_ids: list[str] | None = Field(default=None, max_length=64)
+
+    @model_validator(mode="after")
+    def focused_current_only(self) -> TranscriptRecallRequest:
+        if self.source_limit is not None and self.include_superseded:
+            raise ValueError("Focused source lookup requires current evidence")
+        for field_name in ("exclude_event_ids", "only_event_ids"):
+            vals = getattr(self, field_name)
+            if vals is not None and any(not isinstance(v, str) or not v.strip() for v in vals):
+                raise ValueError(f"{field_name} must contain non-empty event_id strings")
+        return self

@@ -1,4 +1,4 @@
-"""End-to-end tests for GluoMem v6 incremental transcript store, Dual-Loop recall & zero-resurrection purge."""
+"""Test v6 incremental transcripts, dual-loop recall and retraction."""
 
 from __future__ import annotations
 
@@ -42,6 +42,65 @@ def _insert_source_event(
             f"hash-{event_id}",
         ),
     )
+
+
+def test_large_scope_fts_shortlist_applies_scope_before_limit(mind_db):
+    local = MemoryScope("org", "user", "local")
+    foreign = MemoryScope("org", "user", "other")
+    for scope, texts in (
+        (foreign, ["private keyword"] * 600),
+        (local, ["background"] * 512 + ["local keyword witness"]),
+    ):
+        eid = _insert_source_event(
+            mind_db, scope=scope, event_id="event", source_ref="record", content="source"
+        )
+        upsert_transcript_units(
+            mind_db.backend,
+            [TranscriptUnitInput(eid, i, t) for i, t in enumerate(texts)],
+            scope=scope,
+        )
+    statements: list[str] = []
+    mind_db.conn.set_trace_callback(statements.append)
+    try:
+        packet = recall_dual_loop(mind_db.backend, "keyword missing", scope=local, stage1_k=32)
+    finally:
+        mind_db.conn.set_trace_callback(None)
+    assert "local keyword witness" in packet.packet
+    assert "private" not in packet.packet
+    # Both AND and OR queries run directly against the scope-partitioned FTS5 index
+    # ordered by BM25 rank, with no correlated per-row FTS probes.
+    matches = [
+        s for s in statements if s.startswith("SELECT rowid AS id FROM (  SELECT rowid, bm25")
+    ]
+    assert len(matches) == 2
+    for statement in matches:
+        plan = [row["detail"] for row in mind_db.fetchall("EXPLAIN QUERY PLAN " + statement)]
+        assert any("VIRTUAL TABLE INDEX" in step for step in plan)
+        assert all("CORRELATED" not in step for step in plan)
+        assert mind_db.scalar(statement) in (
+            None,
+            mind_db.scalar(
+                "SELECT id FROM transcript_units WHERE content = 'local keyword witness'"
+            ),
+        )
+
+
+def test_large_scope_fts_ranks_by_bm25_and_cross_script(mind_db):
+    local = MemoryScope("org", "user", "ranked")
+    eid = _insert_source_event(
+        mind_db, scope=local, event_id="history", source_ref="chat", content="source"
+    )
+    # 520 older low-relevance filler rows mentioning 'katalog', followed by a later
+    # dense match written in Serbian Cyrillic. Oldest-first truncation would drop it.
+    filler = [f"[2026-01-01] note {i}: katalog filler text words" for i in range(520)]
+    target = "[2026-12-01] Ана: каталог каталог одобрен каталог"
+    upsert_transcript_units(
+        mind_db.backend,
+        [TranscriptUnitInput(eid, i, t) for i, t in enumerate([*filler, target])],
+        scope=local,
+    )
+    res = recall_dual_loop(mind_db.backend, "katalog odobren", scope=local, stage1_k=16)
+    assert "одобрен" in res.packet
 
 
 def test_v6_dual_loop_scope_isolation_and_zero_resurrection_on_retract(tmp_path):

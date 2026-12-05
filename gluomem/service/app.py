@@ -645,19 +645,18 @@ def create_app(
             req.query,
             scope=scope,
             max_bytes=req.max_bytes,
+            frame_search=rt.search,
+            source_limit=req.source_limit,
             include_observations=req.include_observations,
             include_profile=req.include_profile,
             obs_fraction=req.obs_fraction,
             include_superseded=req.include_superseded,
+            include_candidates=req.include_candidates,
+            exclude_event_ids=req.exclude_event_ids,
+            only_event_ids=req.only_event_ids,
         )
-        return TranscriptRecallResponse(
-            packet=result.packet,
-            unit_ids=list(result.unit_ids),
-            observation_ids=list(result.observation_ids),
-            profile_keys=list(result.profile_keys),
-            bytes_used=result.bytes_used,
-            stage1_candidates=result.stage1_candidates,
-            latency_ms=round((time.perf_counter() - started) * 1000, 3),
+        return TranscriptRecallResponse.model_validate(
+            {**asdict(result), "latency_ms": round((time.perf_counter() - started) * 1000, 3)}
         )
 
     @app.get("/v1/memories", response_model=ListMemoriesResponse)

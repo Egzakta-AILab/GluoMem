@@ -20,12 +20,12 @@ from gluomem.migrations import (
 
 @pytest.mark.parametrize("command", ["heads", "upgrade", "downgrade"])
 def test_migration_cli(command: str, capsys: pytest.CaptureFixture[str]) -> None:
-    assert get_heads() == ["0006_v6"]
+    assert get_heads() == ["0007_frame_tokens"]
     assert get_revisions()[0]["down_revision"] is None
     args = ["migrate", command]
     if command != "heads":
         args += [
-            "head" if command == "upgrade" else "0006_v6:base",
+            "head" if command == "upgrade" else "0007_frame_tokens:base",
             "--sql",
             "--schema",
             "tenant_schema",
@@ -35,7 +35,7 @@ def test_migration_cli(command: str, capsys: pytest.CaptureFixture[str]) -> None
     assert main(args) == 0
     output = capsys.readouterr().out
     if command == "heads":
-        assert output.strip() == "0006_v6"
+        assert output.strip() == "0007_frame_tokens"
     else:
         assert output.index("CREATE SCHEMA IF NOT EXISTS tenant_schema") < output.index(
             "tenant_schema.alembic_version"
@@ -62,6 +62,11 @@ def test_migration_cli(command: str, capsys: pytest.CaptureFixture[str]) -> None
             assert "ADD COLUMN valid_to" in output
             assert "CREATE TABLE transcript_units" in output
             assert "CREATE TABLE transcript_unit_vec" in output
+            assert "CREATE TABLE frame_token_vectors" in output
+            assert "CREATE TABLE chunk_token_vectors" in output
+            assert "idx_transcript_units_dated_fts" in output
+            assert "USING gin" in output
+            assert "multivec_blob BYTEA NOT NULL" in output
             assert "CREATE TABLE distilled_observations" in output
             assert "CREATE TABLE scope_profiles" in output
             assert "definition_hash" in output
@@ -75,6 +80,9 @@ def test_migration_cli(command: str, capsys: pytest.CaptureFixture[str]) -> None
                 "Cannot downgrade while working memory states or procedure metadata exist" in output
             )
             assert "DROP TABLE procedure_metadata;" in output
+            assert "DROP INDEX" in output and "idx_transcript_units_dated_fts" in output
+            assert "DROP TABLE chunk_token_vectors;" in output
+            assert "DROP TABLE frame_token_vectors;" in output
             assert "DROP TABLE working_memory_states;" in output
             assert "LOCK TABLE source_event_turns IN ACCESS EXCLUSIVE MODE" in output
             assert "Cannot downgrade while episodic outbox turns exist" in output

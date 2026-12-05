@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal, get_args
@@ -75,6 +76,12 @@ def scope_sql(alias: str = "") -> str:
     """Predicate matching one scope; bind with ``*scope.as_tuple()``."""
     p = f"{alias}." if alias else ""
     return f"{p}tenant_id = ? AND {p}principal_id = ? AND {p}namespace = ?"
+
+
+def scope_fts_token(scope: MemoryScope) -> str:
+    """Deterministic ASCII token representing ``scope`` for FTS5 scope partitioning."""
+    raw = "\x00".join(scope.as_tuple()).encode("utf-8")
+    return "s_" + hashlib.sha256(raw).hexdigest()[:24]
 
 
 def eligible_sql(alias: str = "") -> str:

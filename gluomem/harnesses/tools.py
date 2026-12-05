@@ -18,6 +18,7 @@ if TYPE_CHECKING:
         IngestEventResponse,
         MemoryFrameModel,
         RecallResponse,
+        TranscriptRecallResponse,
     )
 
 WorkingStateAction = Literal["get", "upsert", "archive", "pre_compact", "post_compact"]
@@ -47,6 +48,18 @@ def _parse_working_state_action(raw: str) -> WorkingStateAction:
 @runtime_checkable
 class MemoryClientProtocol(Protocol):
     """Common client contract satisfied by ``EmbeddedMemoryClient`` and ``GluoMemClient``."""
+
+    def recall_dual_loop(
+        self,
+        query: str,
+        *,
+        max_bytes: int = 4096,
+        source_limit: int | None = None,
+        include_candidates: bool = False,
+        exclude_event_ids: Sequence[str] | None = None,
+        only_event_ids: Sequence[str] | None = None,
+        scope: Any = None,
+    ) -> TranscriptRecallResponse: ...
 
     def recall(
         self,
@@ -236,6 +249,54 @@ TOOL_SPECS: tuple[dict[str, Any], ...] = (
 
 
 EXTENDED_TOOL_SPECS: tuple[dict[str, Any], ...] = (
+    {
+        "name": "memory_recall_transcript",
+        "description": "Retrieve a bounded transcript packet and source citations for a question.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "minLength": 1, "maxLength": 4096},
+                "max_bytes": {"type": "integer", "minimum": 64, "maximum": 16384},
+                "source_limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 32,
+                    "description": (
+                        "Focus on up to this many current source events. "
+                        "Use one for a single-document question."
+                    ),
+                },
+                "detail": {
+                    "type": "string",
+                    "enum": ["full", "compact"],
+                    "default": "full",
+                    "description": "Compact returns text, event revisions and quote handles.",
+                },
+                "include_candidates": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": (
+                        "Include factual metadata for ranked eligible sources (both packed "
+                        "and deferred) so the agent can decide whether to fetch another witness."
+                    ),
+                },
+                "exclude_event_ids": {
+                    "type": "array",
+                    "items": {"type": "string", "minLength": 1},
+                    "maxItems": 64,
+                    "description": "Skip already-read source events on a follow-up recall.",
+                },
+                "only_event_ids": {
+                    "type": "array",
+                    "items": {"type": "string", "minLength": 1},
+                    "maxItems": 64,
+                    "description": "Fetch cited passages only from these deferred event IDs.",
+                },
+            },
+            "required": ["query"],
+            "additionalProperties": False,
+        },
+    },
     {
         "name": "memory_compile_context",
         "description": (
@@ -463,6 +524,74 @@ class MemoryToolPack:
             recall_kwargs["include_sources"] = True
         resp = self._client.recall(query, **recall_kwargs)
         return resp.model_dump(mode="json")
+
+    def memory_recall_transcript(
+        self,
+        query: str,
+        *,
+        max_bytes: int = 4096,
+        detail: Literal["full", "compact"] = "full",
+        source_limit: int | None = None,
+        include_candidates: bool = False,
+        exclude_event_ids: Sequence[str] | None = None,
+        only_event_ids: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        """Return a scoped transcript, verified source handles, and optional candidate manifest."""
+        from gluomem.service.schemas import TranscriptRecallRequest
+
+        req = TranscriptRecallRequest(
+            query=query,
+            max_bytes=max_bytes,
+            source_limit=source_limit,
+            include_candidates=include_candidates,
+            exclude_event_ids=list(exclude_event_ids) if exclude_event_ids is not None else None,
+            only_event_ids=list(only_event_ids) if only_event_ids is not None else None,
+        )
+        if detail not in ("full", "compact"):
+            raise ValueError("detail must be full or compact")
+        extra_kwargs: dict[str, Any] = {}
+        if req.source_limit is not None:
+            extra_kwargs["source_limit"] = req.source_limit
+        if req.include_candidates:
+            extra_kwargs["include_candidates"] = True
+        if req.exclude_event_ids is not None:
+            extra_kwargs["exclude_event_ids"] = req.exclude_event_ids
+        if req.only_event_ids is not None:
+            extra_kwargs["only_event_ids"] = req.only_event_ids
+        response = self._client.recall_dual_loop(
+            req.query,
+            max_bytes=req.max_bytes,
+            scope=self._eff_scope(),
+            **extra_kwargs,
+        )
+        if detail == "full":
+            return response.model_dump(mode="json")
+        fields = {"frame_id", "event_id", "revision", "packet_start", "packet_end"}
+        out = response.model_dump(
+            mode="json", include={"packet": True, "citations": {"__all__": fields}}
+        )
+        if req.include_candidates:
+            # Compact view omits already-cited witnesses and null fields to minimize token overhead.
+            deferred = [
+                {
+                    k: v
+                    for k, v in {
+                        "event_id": c.event_id,
+                        "revision": c.revision,
+                        "participant_id": c.participant_id,
+                        "observed_at": c.observed_at,
+                        "rank": c.rank,
+                        "score_ratio": c.score_ratio,
+                        "bytes_available": c.bytes_available,
+                    }.items()
+                    if v is not None
+                }
+                for c in response.candidates
+                if not c.included
+            ][:5]
+            out["candidates"] = deferred
+            out["deferred_sources"] = response.deferred_sources
+        return out
 
     def memory_remember(
         self,
@@ -735,6 +864,7 @@ class MemoryToolPack:
             callables.extend(
                 [
                     self.memory_compile_context,
+                    self.memory_recall_transcript,
                     self.memory_expand_source,
                     self.memory_record_procedure,
                     self.memory_working_state,
@@ -752,6 +882,8 @@ class MemoryToolPack:
         # Identity is host-owned, not an argument in the agent dispatch protocol.
         parsed.pop("scope", None)
         match name:
+            case "memory_recall_transcript" if self._include_extended_tools:
+                return self.memory_recall_transcript(**parsed)
             case "memory_recall":
                 raw_kinds = parsed.get("kinds")
                 raw_budget = parsed.get("token_budget")

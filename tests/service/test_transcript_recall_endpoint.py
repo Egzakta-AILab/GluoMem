@@ -8,7 +8,7 @@ from typing import Any
 
 import httpx
 
-from gluomem.client.sdk import GluoMemClient
+from gluomem.client.sdk import AsyncGluoMemClient, GluoMemClient
 from gluomem.config.app_config import load_config
 from gluomem.embedding.providers import MockEmbedder
 from gluomem.frames.store import FrameStore
@@ -45,6 +45,7 @@ def test_http_transcript_recall_endpoint_and_sdk(tmp_path):
             "models.mock.dim": 16,
             "storage.vector_dim": 16,
             "write.extraction_backend": "fake",
+            "write.source_first": True,
         }
     )
     db_path = tmp_path / "svc.db"
@@ -112,6 +113,62 @@ def test_http_transcript_recall_endpoint_and_sdk(tmp_path):
             assert resp.bytes_used <= 2048
             assert len(resp.unit_ids) == 1
             assert len(resp.observation_ids) == 1
+            quote = "Мина доставља каталог у петак."
+            sdk.ingest_event(
+                event_id="catalog",
+                source_ref="meeting/2",
+                messages=[
+                    {"message_id": "m2", "role": "user", "participant_id": "Мина", "content": quote}
+                ],
+            )
+            sdk.ingest_event(
+                event_id="catalog-update",
+                source_ref="meeting/3",
+                messages=[
+                    {
+                        "message_id": "m3",
+                        "role": "user",
+                        "participant_id": "Лука",
+                        "content": "Нови каталог иде Јелени.",
+                    }
+                ],
+            )
+
+            async def read_native():
+                async with AsyncGluoMemClient(
+                    base_url="http://testserver",
+                    service_key="test-key",
+                    default_scope=scope,
+                    transport=httpx.ASGITransport(app=app),
+                ) as async_sdk:
+                    first = await async_sdk.recall_dual_loop(
+                        "каталог", max_bytes=2048, source_limit=1, include_candidates=True
+                    )
+                    second = await async_sdk.recall_dual_loop(
+                        "каталог",
+                        max_bytes=2048,
+                        source_limit=1,
+                        exclude_event_ids=[first.citations[0].event_id],
+                    )
+                    return first, second
+
+            native, followup = asyncio.run(read_native())
+            assert native.observation_ids == [] and native.unit_ids == []
+            assert native.deferred_sources == 1
+            assert len(native.candidates) == 2
+            assert followup.citations[0].event_id != native.citations[0].event_id
+            all_cites = [*native.citations, *followup.citations]
+            cite = next(c for c in all_cites if c.event_id == "catalog")
+            assert (cite.participant_id, cite.message_id, cite.source_ref) == (
+                "Мина",
+                "m2",
+                "meeting/2",
+            )
+            src_packet = native.packet if cite in native.citations else followup.packet
+            assert (
+                src_packet[cite.packet_start : cite.packet_end]
+                == quote[cite.span_start : cite.span_end]
+            )
         finally:
             sdk.close()
     finally:
