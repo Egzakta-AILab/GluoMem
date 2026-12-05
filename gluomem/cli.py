@@ -404,18 +404,44 @@ def _cmd_mcp(args: argparse.Namespace) -> int:
     from gluomem.mcp.server import McpServer, run_stdio_server
 
     scope = _scope_from_cli_args(args)
+    extended = bool(getattr(args, "extended_tools", False))
+    confirm_forget = bool(getattr(args, "confirm_forget", False))
     if args.url:
         key = args.service_key or os.environ.get("GLUOMEM_SERVICE_KEY", "")
         with GluoMemClient(args.url, service_key=key, default_scope=scope) as client:
-            return run_stdio_server(McpServer(client, default_scope=scope))
+            return run_stdio_server(
+                McpServer(
+                    client,
+                    default_scope=scope,
+                    include_extended_tools=extended,
+                    require_forget_confirmation=confirm_forget,
+                )
+            )
 
     cfg = _config_from(args)
     with EmbeddedMemoryClient.open(args.db, cfg=cfg, default_scope=scope) as client:
-        return run_stdio_server(McpServer(client, default_scope=scope))
+        return run_stdio_server(
+            McpServer(
+                client,
+                default_scope=scope,
+                include_extended_tools=extended,
+                require_forget_confirmation=confirm_forget,
+            )
+        )
 
 
 def _add_mcp_parser(sub: argparse._SubParsersAction) -> None:
     mcp_parser = sub.add_parser("mcp", help="run JSON-RPC 2.0 Model Context Protocol stdio server")
+    mcp_parser.add_argument(
+        "--extended-tools",
+        action="store_true",
+        help="expose L0/L1/L2 context compile, expand, working-memory, and procedure MCP tools",
+    )
+    mcp_parser.add_argument(
+        "--confirm-forget",
+        action="store_true",
+        help="require explicit confirm=true before memory_forget deletes a frame",
+    )
     _add_scope_and_client_args(mcp_parser)
 
 

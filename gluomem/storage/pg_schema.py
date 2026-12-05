@@ -88,6 +88,8 @@ def build_metadata(dim: int = 384) -> sa.MetaData:
         integer("access_count"),
         stamp("created_at"),
         text("event_time"),
+        text("valid_from"),
+        text("valid_to"),
         stamp("last_accessed"),
         text("content_hash"),
         sa.ForeignKeyConstraint(
@@ -435,4 +437,63 @@ def build_metadata(dim: int = 384) -> sa.MetaData:
         sa.CheckConstraint("verification_status IN ('hypothesis','supported','tested','refuted')"),
     )
     index("idx_procedure_meta_scope_status", procedures, *_SCOPE, "verification_status")
+    t_units = table(
+        "transcript_units",
+        ident(),
+        *scope(),
+        ref("source_event_id", "source_events.id", nullable=False, ondelete="CASCADE"),
+        integer("unit_ordinal", "0"),
+        text("session_key"),
+        text("speaker"),
+        text("event_date"),
+        text("content", nullable=False),
+        text("dated_content", "", nullable=False),
+        text("entities_json", "[]", nullable=False),
+        integer("is_user", "0"),
+        integer("bytes", "0"),
+        text("status", "active", nullable=False),
+        stamp("created_at"),
+        sa.UniqueConstraint("source_event_id", "unit_ordinal"),
+        sa.CheckConstraint("status IN ('active','superseded','retracted')"),
+    )
+    index("idx_transcript_units_scope_status", t_units, *_SCOPE, "status", "event_date")
+    index("idx_transcript_units_event", t_units, "source_event_id")
+    table(
+        "transcript_unit_vec",
+        sa.Column(
+            "unit_id",
+            sa.BigInteger,
+            sa.ForeignKey("transcript_units.id", ondelete="CASCADE"),
+            primary_key=True,
+            autoincrement=False,
+        ),
+        sa.Column("dim", sa.Integer, nullable=False),
+        sa.Column("mean_vec_blob", sa.LargeBinary, nullable=True),
+        sa.Column("multivec_blob", sa.LargeBinary, nullable=False),
+    )
+    d_obs = table(
+        "distilled_observations",
+        ident(),
+        *scope(),
+        text("session_key", nullable=False),
+        text("fact", nullable=False),
+        text("event_date"),
+        text("session_date"),
+        text("kind", "fact", nullable=False),
+        text("entities_json", "[]", nullable=False),
+        text("source_event_ids_json", "[]", nullable=False),
+        text("source_turn_ids_json", "[]", nullable=False),
+        sa.Column("multivec_blob", sa.LargeBinary, nullable=True),
+        text("status", "active", nullable=False),
+        stamp("created_at"),
+        sa.CheckConstraint("status IN ('active','superseded','retracted')"),
+    )
+    index("idx_distilled_obs_scope_status", d_obs, *_SCOPE, "status", "session_key")
+    table(
+        "scope_profiles",
+        *(sa.Column(name, sa.Text, primary_key=True) for name in (*_SCOPE, "profile_key")),
+        text("content", nullable=False),
+        text("source_event_ids_json", "[]", nullable=False),
+        stamp("updated_at"),
+    )
     return metadata

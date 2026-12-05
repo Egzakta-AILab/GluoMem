@@ -37,6 +37,7 @@ from gluomem.client.models import (
     ScopeModel,
     SourceType,
     SweepExpiredResponse,
+    TranscriptRecallResponse,
     VerificationStatus,
     WorkingMemoryResponse,
     WorkingStatus,
@@ -339,6 +340,32 @@ class _Operations:
 
     def export_memories(self, *, scope: Any = None) -> _Spec[dict[str, Any]]:
         return self._spec("POST", "/v1/memories:export", dict[str, Any], scope=scope)
+
+    def recall_dual_loop(
+        self,
+        query: str,
+        *,
+        max_bytes: int = 4096,
+        include_observations: bool = True,
+        include_profile: bool = True,
+        obs_fraction: float = 0.55,
+        include_superseded: bool = False,
+        scope: Any = None,
+    ) -> _Spec[TranscriptRecallResponse]:
+        return self._spec(
+            "POST",
+            "/v1/transcript:recall",
+            TranscriptRecallResponse,
+            scope=scope,
+            json={
+                "query": query,
+                "max_bytes": max_bytes,
+                "include_observations": include_observations,
+                "include_profile": include_profile,
+                "obs_fraction": obs_fraction,
+                "include_superseded": include_superseded,
+            },
+        )
 
     def compile_context(
         self,
@@ -657,6 +684,9 @@ class GluoMemClient(_Transport):
 
     def recall(self, query: str, **kwargs: Any) -> RecallResponse:
         return self._send(self._ops.recall(query, **kwargs))
+
+    def recall_dual_loop(self, query: str, **kwargs: Any) -> TranscriptRecallResponse:
+        return self._send(self._ops.recall_dual_loop(query, **kwargs))
 
     def search_outbox(self, query: str, **kwargs: Any) -> OutboxSearchResponse:
         return self._send(self._ops.search_outbox(query, **kwargs))
@@ -1719,6 +1749,46 @@ class EmbeddedMemoryClient:
             if job.scope != eff_scope:
                 raise KeyError(job_id)
             return JobResponse.model_validate(job)
+
+        return self._call(_op)
+
+    def recall_dual_loop(
+        self,
+        query: str,
+        *,
+        max_bytes: int = 4096,
+        query_multivec: Any = None,
+        include_observations: bool = True,
+        include_profile: bool = True,
+        obs_fraction: float = 0.55,
+        include_superseded: bool = False,
+        scope: Any = None,
+    ) -> TranscriptRecallResponse:
+        from gluomem.search.transcript_store import recall_dual_loop
+
+        def _op() -> TranscriptRecallResponse:
+            eff_scope = self._scope(scope)
+            started = time.perf_counter()
+            res = recall_dual_loop(
+                self.db.backend,
+                query,
+                scope=eff_scope,
+                max_bytes=max_bytes,
+                query_multivec=query_multivec,
+                include_observations=include_observations,
+                include_profile=include_profile,
+                obs_fraction=obs_fraction,
+                include_superseded=include_superseded,
+            )
+            return TranscriptRecallResponse(
+                packet=res.packet,
+                unit_ids=list(res.unit_ids),
+                observation_ids=list(res.observation_ids),
+                profile_keys=list(res.profile_keys),
+                bytes_used=res.bytes_used,
+                stage1_candidates=res.stage1_candidates,
+                latency_ms=round((time.perf_counter() - started) * 1000, 3),
+            )
 
         return self._call(_op)
 

@@ -101,3 +101,48 @@ def test_incumbent_still_extracts_and_consolidates(tmp_path, cfg, frame_store):
         client.ingest_event(event_id="two", source_ref="two", content=quote)
     assert extractors.calls["extract_event_claims"] == 2
     assert extractors.calls["consolidate_claim"] >= 2
+
+
+def test_source_first_include_assistant_retains_attributed_turns(tmp_path, cfg, frame_store):
+    cfg = cfg.with_overrides(
+        {
+            "write.source_first": True,
+            "write.source_first_include_assistant": True,
+            "write.cognify.enabled": False,
+        }
+    )
+    extractors = FakeExtractors(banner=False)
+    with EmbeddedMemoryClient.open(
+        tmp_path / "source-first-assistant.mind",
+        cfg=cfg,
+        embedder=frame_store._embedder,
+        extractors=extractors,
+    ) as client:
+        messages = [
+            {
+                "message_id": "m1",
+                "role": "user",
+                "content": "Which guitar bridge should I try?",
+                "timestamp": "2026-03-02T09:00:00Z",
+                "participant_id": "alice",
+            },
+            {
+                "message_id": "m2",
+                "role": "assistant",
+                "content": "Try a brass compensated saddle for brighter attack.",
+                "timestamp": "2026-03-02T09:00:05Z",
+            },
+            {
+                "message_id": "m3",
+                "role": "tool",
+                "content": "inventory_check: brass saddle in stock",
+                "timestamp": "2026-03-02T09:00:06Z",
+            },
+        ]
+        res = client.ingest_event(event_id="e1", source_ref="chat:1", messages=messages)
+        assert len(res.frames) == 3
+        by_source = {f.source: f.content for f in res.frames}
+        assert by_source["user_stated"] == "Which guitar bridge should I try?"
+        assert by_source["agent_inferred"] == "Try a brass compensated saddle for brighter attack."
+        assert by_source["tool_verified"] == "inventory_check: brass saddle in stock"
+    assert not sum(extractors.calls.values())

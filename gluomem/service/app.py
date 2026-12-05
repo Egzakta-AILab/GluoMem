@@ -36,6 +36,7 @@ from gluomem.client.models import (
     ReviewResponse,
     ScopeModel,
     SweepExpiredResponse,
+    TranscriptRecallResponse,
     VerificationStatus,
     WorkingMemoryResponse,
 )
@@ -112,6 +113,7 @@ from gluomem.service.schemas import (
     RetractSourceRequest,
     ReviewRequest,
     SweepExpiredRequest,
+    TranscriptRecallRequest,
     UpsertWorkingMemoryRequest,
 )
 from gluomem.storage.db import MindDB
@@ -626,6 +628,35 @@ def create_app(
         )
         return OutboxSearchResponse(
             hits=[OutboxTurnModel.model_validate(hit) for hit in raw_hits],
+            latency_ms=round((time.perf_counter() - started) * 1000, 3),
+        )
+
+    @app.post("/v1/transcript:recall", response_model=TranscriptRecallResponse)
+    def recall_transcript_endpoint(
+        req: TranscriptRecallRequest,
+        scope: Annotated[MemoryScope, Depends(require_scope)],
+        rt: Annotated[_Runtime, Depends(runtime)],
+    ) -> TranscriptRecallResponse:
+        from gluomem.search.transcript_store import recall_dual_loop
+
+        started = time.perf_counter()
+        result = recall_dual_loop(
+            rt.db.backend,
+            req.query,
+            scope=scope,
+            max_bytes=req.max_bytes,
+            include_observations=req.include_observations,
+            include_profile=req.include_profile,
+            obs_fraction=req.obs_fraction,
+            include_superseded=req.include_superseded,
+        )
+        return TranscriptRecallResponse(
+            packet=result.packet,
+            unit_ids=list(result.unit_ids),
+            observation_ids=list(result.observation_ids),
+            profile_keys=list(result.profile_keys),
+            bytes_used=result.bytes_used,
+            stage1_candidates=result.stage1_candidates,
             latency_ms=round((time.perf_counter() - started) * 1000, 3),
         )
 

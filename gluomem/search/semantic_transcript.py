@@ -44,6 +44,8 @@ class LocalTranscriptEncoder:
         dtype: str = "float32",
         batch_size: int = 16,
         max_length: int = 1024,
+        allow_remote_code: bool = False,
+        truncate: bool = False,
     ) -> None:
         self._snapshot = Path(snapshot).expanduser().resolve()
         if not (self._snapshot / "config.json").is_file():
@@ -58,6 +60,8 @@ class LocalTranscriptEncoder:
         self._dtype = dtype
         self._batch_size = batch_size
         self._max_length = max_length
+        self._allow_remote_code = bool(allow_remote_code)
+        self._truncate = bool(truncate)
         self._model: Any = None
         self._tokenizer: Any = None
         self._lock = RLock()
@@ -70,7 +74,7 @@ class LocalTranscriptEncoder:
             import torch
             from transformers import AutoConfig, AutoModel, AutoTokenizer
 
-            options = {"local_files_only": True, "trust_remote_code": False}
+            options = {"local_files_only": True, "trust_remote_code": self._allow_remote_code}
             config = AutoConfig.from_pretrained(self._snapshot, **options)
             # Some text encoders advertise optional audio and vision towers.
             for name in ("vision_config", "audio_config"):
@@ -105,10 +109,11 @@ class LocalTranscriptEncoder:
                 batch = self._tokenizer(
                     [prefix + texts[i] for i in indices],
                     padding=True,
-                    truncation=False,
+                    truncation=self._truncate,
+                    max_length=self._max_length if self._truncate else None,
                     return_tensors="pt",
                 )
-                if batch["input_ids"].shape[1] > self._max_length:
+                if not self._truncate and batch["input_ids"].shape[1] > self._max_length:
                     raise ValueError("Transcript encoder input exceeds its token limit")
                 batch = batch.to(self._device)
                 mask = batch["attention_mask"]

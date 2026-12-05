@@ -291,3 +291,13 @@ class DreamAuditResponse(_Resp):
     skipped_fold_gops: list[str] = Field(default_factory=list)
     refreshed_session_gops: list[str] = Field(default_factory=list)
     scrubbed_session_gops: list[str] = Field(default_factory=list)
+
+
+class TranscriptRecallResponse(_Resp):
+    packet: str
+    unit_ids: list[int] = Field(default_factory=list)
+    observation_ids: list[int] = Field(default_factory=list)
+    profile_keys: list[str] = Field(default_factory=list)
+    bytes_used: int
+    stage1_candidates: int = 0
+    latency_ms: float = 0.0

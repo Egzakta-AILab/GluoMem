@@ -7,7 +7,7 @@ from typing import Any
 
 from gluomem.search.multilingual import fold_to_ascii
 from gluomem.storage.backend import DatabaseBackend
-from gluomem.storage.event_window import EventWindow, sqlite_event_window_sql
+from gluomem.storage.event_window import EventWindow, event_window_sql
 from gluomem.storage.scope import MemoryScope, eligible_sql, kinds_sql, resolve_scope, scope_sql
 from gluomem.timeutil import now_iso
 
@@ -34,7 +34,7 @@ def search_like(
         "(content LIKE ? ESCAPE '\\' OR folded_content LIKE ? ESCAPE '\\')" for _ in tokens
     )
     kind_clause, kind_params = kinds_sql(kinds)
-    window_clause, window_params = sqlite_event_window_sql(event_window, "event_time")
+    window_clause, window_params = event_window_sql(backend.dialect, event_window, "event_time")
     params: list[Any] = [
         pattern
         for token in tokens

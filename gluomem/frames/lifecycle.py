@@ -234,6 +234,10 @@ def _erase_source_turns(
         f"{predicate}",
         params,
     )
+    if not message_ids:
+        from gluomem.search.transcript_store import purge_v6_layers_for_source_events
+
+        purge_v6_layers_for_source_events(backend, [event_row_id], scope=scope)
 
 
 def _redact_payloads(
@@ -469,8 +473,14 @@ def supersede_frame_and_dependents(
         exclude_event_row_id=exclude_event_row_id,
         preserve_source=retain_history and all(is_recall_eligible(f) for f in to_supersede),
     )
+    now_sup = now_utc_iso()
     for old_frame in to_supersede:
         store._update(old_frame.id, eff_scope, superseded_by=new_frame_id)
+        store._backend.execute(
+            f"UPDATE memory_frames SET valid_to = COALESCE(valid_to, ?) "
+            f"WHERE {scope_sql()} AND id = ?",
+            (now_sup, *eff_scope.as_tuple(), old_frame.id),
+        )
     store._update(new_frame_id, eff_scope, supersedes=target_frame.id)
     return [f.id for f in to_supersede]
 
@@ -783,6 +793,29 @@ def forget_scope(
             f"DELETE FROM procedure_metadata WHERE {scope_sql()}",
             eff_scope.as_tuple(),
         )
+        if backend.dialect == "sqlite":
+            backend.execute(
+                "DELETE FROM transcript_units_fts WHERE rowid IN ("
+                f"SELECT id FROM transcript_units WHERE {scope_sql()})",
+                eff_scope.as_tuple(),
+            )
+        backend.execute(
+            "DELETE FROM transcript_unit_vec WHERE unit_id IN ("
+            f"SELECT id FROM transcript_units WHERE {scope_sql()})",
+            eff_scope.as_tuple(),
+        )
+        backend.execute(
+            f"DELETE FROM transcript_units WHERE {scope_sql()}",
+            eff_scope.as_tuple(),
+        )
+        backend.execute(
+            f"DELETE FROM distilled_observations WHERE {scope_sql()}",
+            eff_scope.as_tuple(),
+        )
+        backend.execute(
+            f"DELETE FROM scope_profiles WHERE {scope_sql()}",
+            eff_scope.as_tuple(),
+        )
         extra_rids = [
             int(r["id"])
             for r in backend.fetchall(
@@ -919,9 +952,16 @@ def retract_source(
             (*scope.as_tuple(), source_ref),
         )
         events = backend.fetchall(
-            f"SELECT event_id, revision FROM source_events WHERE {scope_sql()} AND source_ref = ?",
+            f"SELECT id, event_id, revision FROM source_events "
+            f"WHERE {scope_sql()} AND source_ref = ?",
             (*scope.as_tuple(), source_ref),
         )
+        if events:
+            from gluomem.search.transcript_store import purge_v6_layers_for_source_events
+
+            purge_v6_layers_for_source_events(
+                backend, [int(r["id"]) for r in events], scope=scope
+            )
         keys = {f"{r['event_id']}:{r['revision']}" for r in events}
         # Jobs can precede their source_events receipt. Match the scoped envelope
         # as well as receipts, using Python JSON for dialect-independent SQL.

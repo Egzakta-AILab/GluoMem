@@ -576,6 +576,7 @@ class WriteConfig(BaseModel):
     frame_model: str = "ipb"
     extraction_backend: str = "dspy"
     source_first: bool = False
+    source_first_include_assistant: bool = False
     backdate_created_at: bool = False
     parallelism: int = Field(default=16, ge=1)
     max_concurrent_llm: int = Field(default=16, ge=1)

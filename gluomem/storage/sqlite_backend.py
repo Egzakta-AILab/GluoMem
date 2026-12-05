@@ -27,7 +27,7 @@ from gluomem.storage.scope import (
 from gluomem.timeutil import now_iso as format_now_iso
 from gluomem.timeutil import utc_key
 
-SQLITE_SCHEMA_VERSION = 5
+SQLITE_SCHEMA_VERSION = 6
 
 _SCHEMA_PATH: Path = Path(__file__).with_name("schema.sql")
 
@@ -245,6 +245,91 @@ class SqliteBackend:
                 for column in ("span_start", "span_end"):
                     if column not in prov_cols:
                         stmts.append(f"ALTER TABLE memory_provenance ADD COLUMN {column} INTEGER;")
+                if version < 6:
+                    frame_cols_v6 = {
+                        row[1] for row in self.conn.execute("PRAGMA table_info(memory_frames)")
+                    }
+                    for column in ("valid_from", "valid_to"):
+                        if column not in frame_cols_v6:
+                            stmts.append(f"ALTER TABLE memory_frames ADD COLUMN {column} TEXT;")
+                    stmts.append(
+                        "CREATE TABLE IF NOT EXISTS transcript_units ("
+                        "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                        "tenant_id TEXT NOT NULL DEFAULT 'local', "
+                        "principal_id TEXT NOT NULL DEFAULT 'default', "
+                        "namespace TEXT NOT NULL DEFAULT 'personal', "
+                        "source_event_id INTEGER NOT NULL "
+                        "REFERENCES source_events(id) ON DELETE CASCADE, "
+                        "unit_ordinal INTEGER NOT NULL DEFAULT 0, "
+                        "session_key TEXT, "
+                        "speaker TEXT, "
+                        "event_date TEXT, "
+                        "content TEXT NOT NULL, "
+                        "dated_content TEXT NOT NULL DEFAULT '', "
+                        "entities_json TEXT NOT NULL DEFAULT '[]', "
+                        "is_user INTEGER NOT NULL DEFAULT 0, "
+                        "bytes INTEGER NOT NULL DEFAULT 0, "
+                        "status TEXT NOT NULL DEFAULT 'active' "
+                        "CHECK(status IN ('active','superseded','retracted')), "
+                        "created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now')), "
+                        "UNIQUE(source_event_id, unit_ordinal));"
+                    )
+                    stmts.append(
+                        "CREATE INDEX IF NOT EXISTS idx_transcript_units_scope_status "
+                        "ON transcript_units("
+                        "tenant_id, principal_id, namespace, status, event_date);"
+                    )
+                    stmts.append(
+                        "CREATE INDEX IF NOT EXISTS idx_transcript_units_event "
+                        "ON transcript_units(source_event_id);"
+                    )
+                    stmts.append(
+                        "CREATE TABLE IF NOT EXISTS transcript_unit_vec ("
+                        "unit_id INTEGER PRIMARY KEY "
+                        "REFERENCES transcript_units(id) ON DELETE CASCADE, "
+                        "dim INTEGER NOT NULL, "
+                        "mean_vec_blob BLOB, "
+                        "multivec_blob BLOB NOT NULL);"
+                    )
+                    stmts.append(
+                        "CREATE VIRTUAL TABLE IF NOT EXISTS transcript_units_fts USING fts5("
+                        "dated_content, content_rowid='id', tokenize='porter unicode61');"
+                    )
+                    stmts.append(
+                        "CREATE TABLE IF NOT EXISTS distilled_observations ("
+                        "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                        "tenant_id TEXT NOT NULL DEFAULT 'local', "
+                        "principal_id TEXT NOT NULL DEFAULT 'default', "
+                        "namespace TEXT NOT NULL DEFAULT 'personal', "
+                        "session_key TEXT NOT NULL, "
+                        "fact TEXT NOT NULL, "
+                        "event_date TEXT, "
+                        "session_date TEXT, "
+                        "kind TEXT NOT NULL DEFAULT 'fact', "
+                        "entities_json TEXT NOT NULL DEFAULT '[]', "
+                        "source_event_ids_json TEXT NOT NULL DEFAULT '[]', "
+                        "source_turn_ids_json TEXT NOT NULL DEFAULT '[]', "
+                        "multivec_blob BLOB, "
+                        "status TEXT NOT NULL DEFAULT 'active' "
+                        "CHECK(status IN ('active','superseded','retracted')), "
+                        "created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now')));"
+                    )
+                    stmts.append(
+                        "CREATE INDEX IF NOT EXISTS idx_distilled_obs_scope_status "
+                        "ON distilled_observations("
+                        "tenant_id, principal_id, namespace, status, session_key);"
+                    )
+                    stmts.append(
+                        "CREATE TABLE IF NOT EXISTS scope_profiles ("
+                        "tenant_id TEXT NOT NULL DEFAULT 'local', "
+                        "principal_id TEXT NOT NULL DEFAULT 'default', "
+                        "namespace TEXT NOT NULL DEFAULT 'personal', "
+                        "profile_key TEXT NOT NULL, "
+                        "content TEXT NOT NULL, "
+                        "source_event_ids_json TEXT NOT NULL DEFAULT '[]', "
+                        "updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now')), "
+                        "PRIMARY KEY (tenant_id, principal_id, namespace, profile_key));"
+                    )
                 stmts.append(f"PRAGMA user_version={SQLITE_SCHEMA_VERSION}; COMMIT;")
                 self.conn.executescript("\n".join(stmts))
             return

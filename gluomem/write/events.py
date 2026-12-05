@@ -238,21 +238,32 @@ class IngestEventResult:
     suppressed_hashes: list[str] = field(default_factory=list)
 
 
-def _direct_claims(event: SourceEvent, *, user_turns_only: bool = False) -> list[ExtractedClaim]:
+def _direct_claims(
+    event: SourceEvent,
+    *,
+    user_turns_only: bool = False,
+    include_assistant: bool = False,
+) -> list[ExtractedClaim]:
     """Direct claim pass-through when kind is explicitly provided or no extractor is active."""
-    effective_kind: MemoryKind = event.kind or ("episode" if user_turns_only else "fact")
+    source_first_mode = user_turns_only or include_assistant
+    effective_kind: MemoryKind = event.kind or ("episode" if source_first_mode else "fact")
     default_source = _SOURCE_TYPE_TO_FRAME_SOURCE[event.source_type]
     claims: list[ExtractedClaim] = []
     if event.messages:
-        allowed_roles = ("user",) if user_turns_only else ("user", "system", "tool")
+        if user_turns_only and include_assistant:
+            allowed_roles: tuple[str, ...] = ("user", "assistant", "tool")
+        elif user_turns_only:
+            allowed_roles = ("user",)
+        else:
+            allowed_roles = ("user", "system", "tool")
         for msg in event.messages:
-            role = msg.role.strip().lower() if user_turns_only else msg.role
+            role = msg.role.strip().lower() if source_first_mode else msg.role
             if role not in allowed_roles:
                 continue
             raw = msg.content.strip()
             if not raw:
                 continue
-            obs_raw = msg.timestamp or (event.event_time if user_turns_only else None)
+            obs_raw = msg.timestamp or (event.event_time if source_first_mode else None)
             obs_raw = obs_raw or event.created_at
             claims.append(
                 ExtractedClaim(
@@ -261,7 +272,7 @@ def _direct_claims(event: SourceEvent, *, user_turns_only: bool = False) -> list
                     kind=effective_kind,
                     confidence=float(event.confidence),
                     event_time=(msg.timestamp or event.event_time)
-                    if user_turns_only
+                    if source_first_mode
                     else event.event_time,
                     verbatim_span=raw,
                     message_role=msg.role,
@@ -375,10 +386,15 @@ def extract_event_claims_from_envelope(
     *,
     extractors: Extractors | None = None,
     source_first: bool = False,
+    source_first_include_assistant: bool = False,
 ) -> list[ExtractedClaim]:
     """Extract claims with quote positions relative to the original source."""
     if source_first and event.source_type == "chat_turn":
-        claims = _direct_claims(event, user_turns_only=True)
+        claims = _direct_claims(
+            event,
+            user_turns_only=True,
+            include_assistant=source_first_include_assistant,
+        )
     else:
         claims = _extract_event_claims(event, _active_extractors(extractors))
     id_counts = Counter(msg.message_id for msg in event.messages)
@@ -901,7 +917,10 @@ def prepare_source_event(
         claims = list(pre_extracted_claims)
     else:
         claims = extract_event_claims_from_envelope(
-            scoped_event, extractors=active_ext, source_first=source_first
+            scoped_event,
+            extractors=active_ext,
+            source_first=source_first,
+            source_first_include_assistant=eff_cfg.write.source_first_include_assistant,
         )
     prepared = [store._prepare_index(claim.content) for claim in claims]
     verdicts = [

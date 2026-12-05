@@ -66,6 +66,8 @@ CREATE TABLE IF NOT EXISTS memory_frames (
     access_count     INTEGER NOT NULL DEFAULT 0,
     created_at       TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now')),
     event_time       TEXT,
+    valid_from       TEXT,
+    valid_to         TEXT,
     last_accessed    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now')),
     content_hash     TEXT,
     FOREIGN KEY (tenant_id, principal_id, namespace, gop_id)
@@ -381,3 +383,75 @@ CREATE TABLE IF NOT EXISTS procedure_metadata (
 
 CREATE INDEX IF NOT EXISTS idx_procedure_meta_scope_status
     ON procedure_metadata(tenant_id, principal_id, namespace, verification_status);
+
+CREATE TABLE IF NOT EXISTS transcript_units (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    tenant_id       TEXT NOT NULL DEFAULT 'local',
+    principal_id    TEXT NOT NULL DEFAULT 'default',
+    namespace       TEXT NOT NULL DEFAULT 'personal',
+    source_event_id INTEGER NOT NULL REFERENCES source_events(id) ON DELETE CASCADE,
+    unit_ordinal    INTEGER NOT NULL DEFAULT 0,
+    session_key     TEXT,
+    speaker         TEXT,
+    event_date      TEXT,
+    content         TEXT NOT NULL,
+    dated_content   TEXT NOT NULL DEFAULT '',
+    entities_json   TEXT NOT NULL DEFAULT '[]',
+    is_user         INTEGER NOT NULL DEFAULT 0,
+    bytes           INTEGER NOT NULL DEFAULT 0,
+    status          TEXT NOT NULL DEFAULT 'active'
+        CHECK(status IN ('active','superseded','retracted')),
+    created_at      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now')),
+    UNIQUE(source_event_id, unit_ordinal)
+);
+
+CREATE INDEX IF NOT EXISTS idx_transcript_units_scope_status
+    ON transcript_units(tenant_id, principal_id, namespace, status, event_date);
+CREATE INDEX IF NOT EXISTS idx_transcript_units_event
+    ON transcript_units(source_event_id);
+
+CREATE TABLE IF NOT EXISTS transcript_unit_vec (
+    unit_id       INTEGER PRIMARY KEY REFERENCES transcript_units(id) ON DELETE CASCADE,
+    dim           INTEGER NOT NULL,
+    mean_vec_blob BLOB,
+    multivec_blob BLOB NOT NULL
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS transcript_units_fts USING fts5(
+    dated_content,
+    content_rowid='id',
+    tokenize='porter unicode61'
+);
+
+CREATE TABLE IF NOT EXISTS distilled_observations (
+    id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+    tenant_id             TEXT NOT NULL DEFAULT 'local',
+    principal_id          TEXT NOT NULL DEFAULT 'default',
+    namespace             TEXT NOT NULL DEFAULT 'personal',
+    session_key           TEXT NOT NULL,
+    fact                  TEXT NOT NULL,
+    event_date            TEXT,
+    session_date          TEXT,
+    kind                  TEXT NOT NULL DEFAULT 'fact',
+    entities_json         TEXT NOT NULL DEFAULT '[]',
+    source_event_ids_json TEXT NOT NULL DEFAULT '[]',
+    source_turn_ids_json  TEXT NOT NULL DEFAULT '[]',
+    multivec_blob         BLOB,
+    status                TEXT NOT NULL DEFAULT 'active'
+        CHECK(status IN ('active','superseded','retracted')),
+    created_at            TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_distilled_obs_scope_status
+    ON distilled_observations(tenant_id, principal_id, namespace, status, session_key);
+
+CREATE TABLE IF NOT EXISTS scope_profiles (
+    tenant_id             TEXT NOT NULL DEFAULT 'local',
+    principal_id          TEXT NOT NULL DEFAULT 'default',
+    namespace             TEXT NOT NULL DEFAULT 'personal',
+    profile_key           TEXT NOT NULL,
+    content               TEXT NOT NULL,
+    source_event_ids_json TEXT NOT NULL DEFAULT '[]',
+    updated_at            TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now')),
+    PRIMARY KEY (tenant_id, principal_id, namespace, profile_key)
+);

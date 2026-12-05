@@ -1009,3 +1009,31 @@ def test_hermes_provider_nested_scope_whole_line_packing_and_auto_approve(
         assert provider.recall_status().count == 1
     finally:
         provider.shutdown()
+
+
+def test_dream_audit_verify_fact_recovery_supports_unicode_serbian_scripts() -> None:
+    # Cyrillic salient nouns + negation must survive verification
+    constituents = ["Корисник не користи Београд сервер него Нови Сад."]
+    assert verify_fact_recovery(
+        "Корисник не користи Београд сервер него Нови Сад.",
+        constituents,
+    )
+    # Dropping negation cue ("не") or city must fail verification
+    assert not verify_fact_recovery(
+        "Корисник користи Београд сервер него Нови Сад.",
+        constituents,
+    )
+    assert not verify_fact_recovery(
+        "Корисник не користи Београд сервер.",
+        constituents,
+    )
+    # Latin diacritics (čćžšđ)
+    latin = ["Korisnik nikada ne koristi žuti ključ za Đerdap."]
+    assert verify_fact_recovery(
+        "Korisnik nikada ne koristi žuti ključ za Đerdap.",
+        latin,
+    )
+    assert not verify_fact_recovery(
+        "Korisnik koristi žuti ključ za Đerdap.",
+        latin,
+    )

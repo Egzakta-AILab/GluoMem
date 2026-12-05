@@ -37,7 +37,7 @@ def test_sqlite_v1_upgrade_preserves_data_and_backfills_old_retractions(tmp_path
         db = MindDB(path, dim=384)
         store = FrameStore(db, embedder=MockEmbedder(dim=384), chunking=cfg.chunking)
         try:
-            assert db.scalar("PRAGMA user_version") == SQLITE_SCHEMA_VERSION == 5
+            assert db.scalar("PRAGMA user_version") == SQLITE_SCHEMA_VERSION == 6
             assert store.get_frame(kept.id).content == "Keep indexed content"
             assert db.fts.search("indexed", 10) == [kept.id]
             assert kept.id in db.frame_vec.ids()

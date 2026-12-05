@@ -225,3 +225,12 @@ class DreamAuditRequest(_Req):
     fold_p_frames: bool = True
     dedup_key: str | None = Field(default=None, min_length=1, max_length=256)
     async_mode: bool = False
+
+
+class TranscriptRecallRequest(_Req):
+    query: str = Field(min_length=1, max_length=4096)
+    max_bytes: int = Field(default=4096, ge=64, le=16384)
+    include_observations: bool = True
+    include_profile: bool = True
+    obs_fraction: float = Field(default=0.55, ge=0.0, le=1.0)
+    include_superseded: bool = False

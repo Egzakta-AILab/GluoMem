@@ -25,7 +25,7 @@ if TYPE_CHECKING:
     from gluomem.kg.graph import KnowledgeGraph
     from gluomem.storage.backend import DatabaseBackend
 
-_TOKEN_RE = re.compile(r"[A-Za-z0-9_']+")
+_TOKEN_RE = re.compile(r"[^\W_]+(?:'[^\W_]+)*", re.UNICODE)
 _NUMBER_RE = re.compile(r"\d+(?:\.\d+)*")
 _STOP_WORDS: frozenset[str] = frozenset(
     {
@@ -72,6 +72,20 @@ _NEGATION_CUES: frozenset[str] = frozenset(
         "forbidden",
         "prohibit",
         "prohibited",
+        "ne",
+        "nije",
+        "nikad",
+        "nikada",
+        "nema",
+        "bez",
+        "zabranjeno",
+        "не",
+        "није",
+        "никад",
+        "никада",
+        "нема",
+        "без",
+        "забрањено",
     }
 )
 

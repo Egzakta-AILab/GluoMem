@@ -29,6 +29,7 @@ from gluomem.search.sources import (
 from gluomem.storage.backend import FtsStore, VectorStore
 from gluomem.storage.db import MindDB
 from gluomem.storage.event_window import EventWindow
+from gluomem.storage.postgres_backend import PgTsVectorStore, PgVectorStore
 from gluomem.storage.scope import MemoryKind, MemoryScope, resolve_scope
 from gluomem.storage.sqlite_backend import SqliteFts5Store
 from gluomem.storage.sqlite_vec import SqliteVecStore
@@ -545,7 +546,7 @@ class HybridSearch:
         if fetch <= 0:
             return []
         sanitized = sanitize(query)
-        if event_window is not None and isinstance(self._fts, SqliteFts5Store):
+        if event_window is not None and isinstance(self._fts, (SqliteFts5Store, PgTsVectorStore)):
             search = partial(self._fts.search, event_window=event_window)
             search_like = partial(self._fts.search_like, event_window=event_window)
         else:
@@ -602,7 +603,9 @@ class HybridSearch:
             return []
         qvec = embed_query_text(self._embedder, query)
         chunk_search = self._chunks_vec.search
-        if event_window is not None and isinstance(self._chunks_vec, SqliteVecStore):
+        if event_window is not None and isinstance(
+            self._chunks_vec, (SqliteVecStore, PgVectorStore)
+        ):
             chunk_search = partial(self._chunks_vec.search, event_window=event_window)
         chunk_hits = chunk_search(qvec, fetch, scope=s, now_iso=now_iso, kinds=kinds)
         ids: list[int] = []
@@ -621,7 +624,9 @@ class HybridSearch:
                 return ids[:fetch]
 
         frame_search = self._frames_vec.search
-        if event_window is not None and isinstance(self._frames_vec, SqliteVecStore):
+        if event_window is not None and isinstance(
+            self._frames_vec, (SqliteVecStore, PgVectorStore)
+        ):
             frame_search = partial(self._frames_vec.search, event_window=event_window)
         frame_hits = frame_search(qvec, fetch, scope=s, now_iso=now_iso, kinds=kinds)
         frame_ids = self._eligible(
