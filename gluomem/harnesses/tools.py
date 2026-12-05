@@ -18,6 +18,7 @@ if TYPE_CHECKING:
         IngestEventResponse,
         MemoryFrameModel,
         RecallResponse,
+        TranscriptRecallResponse,
     )
 
 WorkingStateAction = Literal["get", "upsert", "archive", "pre_compact", "post_compact"]
@@ -47,6 +48,15 @@ def _parse_working_state_action(raw: str) -> WorkingStateAction:
 @runtime_checkable
 class MemoryClientProtocol(Protocol):
     """Common client contract satisfied by ``EmbeddedMemoryClient`` and ``GluoMemClient``."""
+
+    def recall_dual_loop(
+        self,
+        query: str,
+        *,
+        max_bytes: int = 4096,
+        source_limit: int | None = None,
+        scope: Any = None,
+    ) -> TranscriptRecallResponse: ...
 
     def recall(
         self,
@@ -236,6 +246,34 @@ TOOL_SPECS: tuple[dict[str, Any], ...] = (
 
 
 EXTENDED_TOOL_SPECS: tuple[dict[str, Any], ...] = (
+    {
+        "name": "memory_recall_transcript",
+        "description": "Retrieve a bounded transcript packet and source citations for a question.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "minLength": 1, "maxLength": 4096},
+                "max_bytes": {"type": "integer", "minimum": 64, "maximum": 16384},
+                "source_limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 32,
+                    "description": (
+                        "Focus on up to this many current source events. "
+                        "Use one for a single-document question."
+                    ),
+                },
+                "detail": {
+                    "type": "string",
+                    "enum": ["full", "compact"],
+                    "default": "full",
+                    "description": "Compact returns text, event revisions and quote handles.",
+                },
+            },
+            "required": ["query"],
+            "additionalProperties": False,
+        },
+    },
     {
         "name": "memory_compile_context",
         "description": (
@@ -463,6 +501,33 @@ class MemoryToolPack:
             recall_kwargs["include_sources"] = True
         resp = self._client.recall(query, **recall_kwargs)
         return resp.model_dump(mode="json")
+
+    def memory_recall_transcript(
+        self,
+        query: str,
+        *,
+        max_bytes: int = 4096,
+        detail: Literal["full", "compact"] = "full",
+        source_limit: int | None = None,
+    ) -> dict[str, Any]:
+        """Return a scoped transcript and verified source handles."""
+        from gluomem.service.schemas import TranscriptRecallRequest
+
+        req = TranscriptRecallRequest(query=query, max_bytes=max_bytes, source_limit=source_limit)
+        if detail not in ("full", "compact"):
+            raise ValueError("detail must be full or compact")
+        response = self._client.recall_dual_loop(
+            req.query,
+            max_bytes=req.max_bytes,
+            scope=self._eff_scope(),
+            **({"source_limit": req.source_limit} if req.source_limit is not None else {}),
+        )
+        if detail == "full":
+            return response.model_dump(mode="json")
+        fields = {"frame_id", "event_id", "revision", "packet_start", "packet_end"}
+        return response.model_dump(
+            mode="json", include={"packet": True, "citations": {"__all__": fields}}
+        )
 
     def memory_remember(
         self,
@@ -735,6 +800,7 @@ class MemoryToolPack:
             callables.extend(
                 [
                     self.memory_compile_context,
+                    self.memory_recall_transcript,
                     self.memory_expand_source,
                     self.memory_record_procedure,
                     self.memory_working_state,
@@ -752,6 +818,8 @@ class MemoryToolPack:
         # Identity is host-owned, not an argument in the agent dispatch protocol.
         parsed.pop("scope", None)
         match name:
+            case "memory_recall_transcript" if self._include_extended_tools:
+                return self.memory_recall_transcript(**parsed)
             case "memory_recall":
                 raw_kinds = parsed.get("kinds")
                 raw_budget = parsed.get("token_budget")

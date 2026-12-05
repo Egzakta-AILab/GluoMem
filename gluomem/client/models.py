@@ -293,6 +293,21 @@ class DreamAuditResponse(_Resp):
     scrubbed_session_gops: list[str] = Field(default_factory=list)
 
 
+class TranscriptCitationModel(_Resp):
+    """Half-open Unicode character offsets in the source message and returned packet."""
+
+    frame_id: int
+    event_id: str
+    revision: int
+    message_id: str | None
+    participant_id: str | None
+    source_ref: str
+    span_start: int
+    span_end: int
+    packet_start: int
+    packet_end: int
+
+
 class TranscriptRecallResponse(_Resp):
     packet: str
     unit_ids: list[int] = Field(default_factory=list)
@@ -300,4 +315,5 @@ class TranscriptRecallResponse(_Resp):
     profile_keys: list[str] = Field(default_factory=list)
     bytes_used: int
     stage1_candidates: int = 0
+    citations: list[TranscriptCitationModel] = Field(default_factory=list)
     latency_ms: float = 0.0

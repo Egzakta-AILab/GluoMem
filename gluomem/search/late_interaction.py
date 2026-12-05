@@ -18,9 +18,12 @@ import struct
 from dataclasses import dataclass
 from pathlib import Path
 from threading import RLock
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
+
+if TYPE_CHECKING:
+    from gluomem.embedding.fingerprint import EmbedderFingerprint
 
 _BLOB_MAGIC = b"GMV1"
 _HEADER = struct.Struct("<4sHH")  # magic, n_tokens (uint16), dim (uint16)
@@ -182,6 +185,7 @@ class TopKMultiVectorEncoder:
         dim: int = 128,
         device: str = "cuda",
         dtype: str = "bfloat16",
+        index_token_vectors: bool = False,
         batch_size: int = 32,
         max_doc_length: int = 512,
         max_query_length: int = 256,
@@ -192,6 +196,7 @@ class TopKMultiVectorEncoder:
         if dim not in (64, 128, 256, 512):
             raise ValueError(f"Unsupported Matryoshka dim={dim}; expected one of 64, 128, 256, 512")
         self._dim = dim
+        self._index_token_vectors = index_token_vectors
         self._device = device
         self._dtype = dtype
         self._batch_size = batch_size
@@ -208,6 +213,47 @@ class TopKMultiVectorEncoder:
     @property
     def dim(self) -> int:
         return self._dim
+
+    @property
+    def fingerprint(self) -> EmbedderFingerprint:
+        from gluomem.embedding.fingerprint import EmbedderFingerprint
+
+        revision = self._snapshot.name.lower()
+        pinned = len(revision) == 40 and all(c in "0123456789abcdef" for c in revision)
+        return EmbedderFingerprint(
+            implementation="topk-text-mean",
+            model="topk-embed" if pinned else str(self._snapshot.resolve()),
+            revision=revision if pinned else None,
+            dim=self._dim,
+            preprocessing=(
+                f"normalized-token-mean-v1;doc-fp16;dtype={self._dtype};"
+                f"query-max={self._max_query_length};doc-max={self._max_doc_length}"
+            ),
+        )
+
+    def embed(self, text: str) -> np.ndarray:
+        """Mean-pool one document for a GluoMem frame vector index."""
+        return self.embed_batch([text])[0]
+
+    def embed_batch(self, texts: list[str]) -> list[np.ndarray]:
+        vectors = [doc.mean_f16.astype(np.float32) for doc in self.encode_documents(texts)]
+        return [v / max(float(np.linalg.norm(v)), 1e-12) for v in vectors]
+
+    def embed_query(self, text: str) -> np.ndarray:
+        """Encode a query with the checkpoint's distinct query formatting."""
+        return self.encode_for_search(text)[0]
+
+    def encode_for_search(self, text: str) -> tuple[np.ndarray, np.ndarray]:
+        tokens = self.encode_query(text)
+        mean = tokens.mean(axis=0)
+        return mean / max(float(np.linalg.norm(mean)), 1e-12), tokens
+
+    def encode_for_frame(self, text: str) -> tuple[np.ndarray, bytes | None]:
+        doc = self.encode_documents([text])[0]
+        mean = doc.mean_f16.astype(np.float32)
+        return mean / max(float(np.linalg.norm(mean)), 1e-12), (
+            doc.to_bytes() if self._index_token_vectors else None
+        )
 
     def load(self) -> None:
         with self._lock:
@@ -306,12 +352,12 @@ class TopKMultiVectorEncoder:
                 )
                 input_ids = batch["input_ids"].to(self._device)
                 attn_2d = batch["attention_mask"].to(self._device)
-                bsz, seqlen = attn_2d.shape
-                full_mask = attn_2d[:, None, None, :].bool().expand(bsz, 1, seqlen, seqlen)
-                mask_dict = {"full_attention": full_mask, "linear_attention": attn_2d}
+                # With is_causal=False the model builds a bidirectional mask for
+                # full attention and a padding mask for recurrent layers. The
+                # public 2-D input also works on versions without mask-dict support.
                 hidden = self._model(
                     input_ids=input_ids,
-                    attention_mask=mask_dict,
+                    attention_mask=attn_2d,
                     use_cache=False,
                 ).last_hidden_state.float()
                 vecs = torch.nn.functional.normalize(hidden @ self._head_t, p=2, dim=-1)

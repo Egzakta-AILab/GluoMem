@@ -27,7 +27,7 @@ from gluomem.storage.scope import (
 from gluomem.timeutil import now_iso as format_now_iso
 from gluomem.timeutil import utc_key
 
-SQLITE_SCHEMA_VERSION = 6
+SQLITE_SCHEMA_VERSION = 7
 
 _SCHEMA_PATH: Path = Path(__file__).with_name("schema.sql")
 
@@ -329,6 +329,13 @@ class SqliteBackend:
                         "source_event_ids_json TEXT NOT NULL DEFAULT '[]', "
                         "updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now')), "
                         "PRIMARY KEY (tenant_id, principal_id, namespace, profile_key));"
+                    )
+                if version < 7:
+                    stmts.append(
+                        "CREATE TABLE IF NOT EXISTS frame_token_vectors ("
+                        "frame_id INTEGER PRIMARY KEY REFERENCES memory_frames(id) "
+                        "ON DELETE CASCADE,"
+                        "multivec_blob BLOB NOT NULL);"
                     )
                 stmts.append(f"PRAGMA user_version={SQLITE_SCHEMA_VERSION}; COMMIT;")
                 self.conn.executescript("\n".join(stmts))

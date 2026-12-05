@@ -31,19 +31,24 @@ from gluomem.search.late_interaction import (
     cpu_maxsim_rerank_int8,
     normalize_maxsim_scores,
 )
+from gluomem.search.multilingual import cyrillic_to_latin
+from gluomem.search.sources import load_recall_sources
+from gluomem.search.transcript import _bounded
 from gluomem.storage.scope import MemoryScope, scope_sql
 from gluomem.timeutil import now_utc_iso
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+    from gluomem.search.hybrid import HybridSearch
+    from gluomem.search.sources import RecallSource
     from gluomem.storage.backend import DatabaseBackend
 
 # Per-backend scope mean-vector cache: (scope_tuple, include_superseded) -> (ids, mat_f32)
 _MeanCacheEntry = tuple[np.ndarray, np.ndarray]
-_MEAN_CACHE: WeakKeyDictionary[
-    Any, dict[tuple[tuple[str, str, str], bool], _MeanCacheEntry]
-] = WeakKeyDictionary()
+_MEAN_CACHE: WeakKeyDictionary[Any, dict[tuple[tuple[str, str, str], bool], _MeanCacheEntry]] = (
+    WeakKeyDictionary()
+)
 _FTS_TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
 
 
@@ -108,6 +113,20 @@ class DistilledObservationInput:
 
 
 @dataclass(frozen=True, slots=True)
+class TranscriptCitation:
+    frame_id: int
+    event_id: str
+    revision: int
+    message_id: str | None
+    participant_id: str | None
+    source_ref: str
+    span_start: int
+    span_end: int
+    packet_start: int
+    packet_end: int
+
+
+@dataclass(frozen=True, slots=True)
 class DualLoopRecallResult:
     """Structured result from unified v6 transcript + sleep-time recall."""
 
@@ -117,6 +136,7 @@ class DualLoopRecallResult:
     profile_keys: tuple[str, ...]
     bytes_used: int
     stage1_candidates: int
+    citations: tuple[TranscriptCitation, ...] = ()
 
 
 def upsert_transcript_units(
@@ -281,9 +301,7 @@ def purge_v6_layers_for_source_events(
             u_ids = [int(r["id"]) for r in u_rows]
             uph = ",".join("?" for _ in u_ids)
             if backend.dialect == "sqlite":
-                backend.execute(
-                    f"DELETE FROM transcript_units_fts WHERE rowid IN ({uph})", u_ids
-                )
+                backend.execute(f"DELETE FROM transcript_units_fts WHERE rowid IN ({uph})", u_ids)
             backend.execute(f"DELETE FROM transcript_unit_vec WHERE unit_id IN ({uph})", u_ids)
             backend.execute(f"DELETE FROM transcript_units WHERE id IN ({uph})", u_ids)
             deleted_units = len(u_ids)
@@ -403,31 +421,37 @@ def _fetch_stage1_units(
         if terms:
             # Prefer high-selectivity AND query first (avoids 50k full-corpus OR scans!)
             and_q = " ".join(f'"{t}"' for t in terms)
-            # Check quickly without sorting 50k rows: bound raw FTS scan via subquery!
-            fts_rows = backend.fetchall(
-                f"SELECT u.id FROM ("
-                f"  SELECT rowid FROM transcript_units_fts WHERE transcript_units_fts MATCH ? "
-                f"  LIMIT ?"
-                f") f JOIN transcript_units u ON u.id = f.rowid "
-                f"WHERE {scope_sql('u')} AND u.{status_clause} LIMIT ?",
-                (and_q, km_lex * 4, *scope.as_tuple(), km_lex),
+            # Materialize the posting IDs once. A direct JOIN may prompt SQLite to
+            # issue a separate FTS MATCH for every eligible unit in a large scope.
+            scoped_matches = (
+                f"SELECT u.id FROM transcript_units u WHERE {scope_sql('u')} AND u.{status_clause} "
+                "AND u.id IN (SELECT rowid FROM transcript_units_fts "
+                "WHERE transcript_units_fts MATCH ?) "
+                "ORDER BY u.status, u.event_date, u.id LIMIT ?"
             )
+            fts_rows = backend.fetchall(scoped_matches, (*scope.as_tuple(), and_q, km_lex))
             cand_ids.extend(int(r["id"]) for r in fts_rows)
             if len(cand_ids) < 16 and len(terms) >= 2:
                 # Pick rarest/longest terms first so OR stays selective and bounded
                 ranked_terms = sorted(terms, key=lambda t: (-len(t), t))[:4]
                 or_q = " OR ".join(f'"{t}"' for t in ranked_terms)
-                extra_rows = backend.fetchall(
-                    f"SELECT u.id FROM ("
-                    f"  SELECT rowid FROM transcript_units_fts WHERE transcript_units_fts MATCH ? "
-                    f"  LIMIT ?"
-                    f") f JOIN transcript_units u ON u.id = f.rowid "
-                    f"WHERE {scope_sql('u')} AND u.{status_clause} LIMIT ?",
-                    (or_q, km_lex * 4, *scope.as_tuple(), km_lex),
-                )
+                extra_rows = backend.fetchall(scoped_matches, (*scope.as_tuple(), or_q, km_lex))
                 cand_ids.extend(int(r["id"]) for r in extra_rows)
 
-    # Stage-1B: Cached scope mean-vector matmul (< 1 ms at 50,000 rows!)
+    elif backend.dialect == "postgres" and (terms := _fts5_terms(query)):
+        # Tokens are Unicode alphanumerics from _fts5_terms, never raw tsquery syntax.
+        rows = backend.fetchall(
+            "SELECT u.id FROM transcript_units u "
+            "CROSS JOIN to_tsquery('simple', ?) AS t(query) "
+            f"WHERE {scope_sql('u')} AND u.{status_clause} "
+            "AND to_tsvector('simple', u.dated_content) @@ t.query "
+            "ORDER BY ts_rank_cd(to_tsvector('simple', u.dated_content), t.query) "
+            "DESC, u.id LIMIT ?",
+            (" | ".join(terms), *scope.as_tuple(), stage1_k),
+        )
+        cand_ids.extend(int(r["id"]) for r in rows)
+
+    # Stage-1B: Cached scope mean-vector matmul
     if query_multivec is not None:
         vec_ids, mean_mat = _get_or_build_mean_cache(backend, scope, include_superseded)
         if len(vec_ids) > 0:
@@ -474,6 +498,149 @@ def _format_obs(row: Any) -> str:
     return f"[{sd}] {fact}" if sd else fact
 
 
+@dataclass(frozen=True, slots=True)
+class _NativeBinding:
+    frame_id: int
+    source: RecallSource
+    start: int
+    prefix: str
+    rank: int
+
+
+def _source_prefix(src: RecallSource) -> str:
+    return (f"[{src.observed_at}] " if src.observed_at else "") + (
+        f"{src.participant_id}: " if src.participant_id else ""
+    )
+
+
+def _focused_recall(
+    backend: DatabaseBackend,
+    search: HybridSearch,
+    query: str,
+    scope: MemoryScope,
+    budget: int,
+    source_limit: int,
+    stage1_k: int,
+) -> DualLoopRecallResult:
+    ids = search.focused_frame_ids(query, scope=scope, limit=min(stage1_k, 32))
+    sources = load_recall_sources(
+        backend,
+        ids,
+        scope=scope,
+        now_key=now_utc_iso(),
+        all_witnesses=True,
+    )
+    events: set[int] = set()
+    seen: set[tuple[int, str | None, int, int]] = set()
+    lines: list[str] = []
+    citations: list[TranscriptCitation] = []
+    offset = 0
+    remaining = budget
+    for fid in ids:
+        for src in sources.get(fid, ()):
+            if remaining < 32:
+                break
+            event = src.source_event_row_id
+            key = (event, src.message_id, src.span_start, src.span_end)
+            if key in seen or (event not in events and len(events) >= source_limit):
+                continue
+            prefix = _source_prefix(src)
+            room = remaining - len(prefix.encode()) - 1
+            if room <= 0:
+                continue
+            text = src.verbatim_span.encode()[:room].decode(errors="ignore").rstrip()
+            if not text:
+                continue
+            line = prefix + text
+            citations.append(
+                TranscriptCitation(
+                    fid,
+                    src.event_id,
+                    src.revision,
+                    src.message_id,
+                    src.participant_id,
+                    src.source_ref,
+                    src.span_start,
+                    src.span_start + len(text),
+                    offset + len(prefix),
+                    offset + len(line),
+                )
+            )
+            events.add(event)
+            seen.add(key)
+            lines.append(line)
+            offset += len(line) + 1
+            remaining -= len(line.encode()) + 1
+    packet = "\n".join(lines)
+    return DualLoopRecallResult(
+        packet, (), (), (), len(packet.encode()), len(ids), tuple(citations)
+    )
+
+
+def _append_native_spans(
+    backend: DatabaseBackend,
+    frame_search: HybridSearch,
+    query: str,
+    scope: MemoryScope,
+    stage1_k: int,
+    rem_budget: int,
+    u_rows: list[Any],
+) -> tuple[dict[int, _NativeBinding], int]:
+    """Resolve current source spans through the frame indexes maintained by ordinary writes."""
+    bindings: dict[int, _NativeBinding] = {}
+    native_count = 0
+    mixed_candidates = bool(u_rows)
+    hits = frame_search.search(query, scope=scope, limit=min(stage1_k, 32)).hits
+    sources = load_recall_sources(
+        backend,
+        [hit.frame.id for hit in hits],
+        scope=scope,
+        now_key=now_utc_iso(),
+        all_witnesses=True,
+    )
+    seen = {(int(r["source_event_id"]), str(r["content"])) for r in u_rows}
+    seen_spans: set[tuple[int, str | None, int, int]] = set()
+    for rank, hit in enumerate(hits):
+        for src in sources.get(hit.frame.id, ()):
+            identity = (src.source_event_row_id, src.message_id, src.span_start, src.span_end)
+            if identity in seen_spans:
+                continue
+            seen_spans.add(identity)
+            if (src.source_event_row_id, src.verbatim_span) in seen:
+                continue
+            native_count += 1
+            prefix = _source_prefix(src)
+            room = min(1000, rem_budget - len(prefix.encode()) - 1)
+            if room < 4:
+                continue
+            anchor = parse_anchor_date(f"[{src.observed_at[:10]}]") if src.observed_at else None
+            offset = 0
+            for part in _bounded(src.verbatim_span, room):
+                start = src.verbatim_span.index(part, offset)
+                offset = start + len(part)
+                line = prefix + part
+                bindings[len(u_rows)] = _NativeBinding(hit.frame.id, src, start, prefix, rank)
+                u_rows.append(
+                    dict(
+                        id=None,
+                        source_event_id=src.source_event_row_id,
+                        session_key=None,
+                        content=line,
+                        dated_content=build_dated_index_text(line, anchor)
+                        if mixed_candidates
+                        else "",
+                        entities_json=json.dumps(sorted(extract_entities(part)))
+                        if mixed_candidates
+                        else "[]",
+                        is_user=src.message_role == "user",
+                        bytes=len(line.encode()) + 1,
+                        mean_vec_blob=None,
+                        multivec_blob=None,
+                    )
+                )
+    return bindings, native_count
+
+
 def recall_dual_loop(
     backend: DatabaseBackend,
     query: str,
@@ -487,10 +654,22 @@ def recall_dual_loop(
     obs_fraction: float = 0.55,
     include_superseded: bool = False,
     complementary_l2: bool = False,
+    frame_search: HybridSearch | None = None,
+    source_limit: int | None = None,
 ) -> DualLoopRecallResult:
     """Unified scope-isolated v6 recall supporting CPU BM25, Single-Vec, and Int8 MaxSim."""
     if not query.strip() or max_bytes <= 0:
         return DualLoopRecallResult("", (), (), (), 0, 0)
+    if source_limit is not None:
+        if type(source_limit) is not int or not 1 <= source_limit <= 32:
+            raise ValueError("source_limit must be an integer from 1 to 32")
+        if frame_search is None or include_superseded:
+            raise ValueError(
+                "Focused recall needs current frame search and a source_limit from 1 to 32"
+            )
+        return _focused_recall(
+            backend, frame_search, query, scope, max_bytes, source_limit, stage1_k
+        )
 
     intent = parse_query_intent(query)
     status_clause = (
@@ -594,15 +773,48 @@ def recall_dual_loop(
     )
     rem_budget = max(0, max_bytes - prof_bytes - obs_bytes - overhead)
 
+    bindings: dict[int, _NativeBinding] = {}
+    native_count = 0
+    if frame_search is not None and rem_budget >= 64:
+        bindings, native_count = _append_native_spans(
+            backend, frame_search, query, scope, stage1_k, rem_budget, u_rows
+        )
     chosen_unit_ids: list[int] = []
+    citations: list[TranscriptCitation] = []
     verb_lines: list[str] = []
     stage1_count = stage1_prefilter_n
 
-    if u_rows and rem_budget >= 64:
+    if bindings and len(bindings) == len(u_rows):
+        # Frame ranking already combines lexical and semantic retrieval. Preserve
+        # its order across languages when this is the only source of candidates.
+        selected = []
+        remaining = rem_budget
+        for i, row in enumerate(u_rows):
+            line = str(row["content"])
+            if row["bytes"] > remaining:
+                prefix = bindings[i].prefix
+                space = remaining - len(prefix.encode()) - 1
+                if space < 32:
+                    continue
+                excerpt = line[len(prefix) :].encode()[:space].decode(errors="ignore").rstrip()
+                if not excerpt:
+                    continue
+                line = prefix + excerpt
+                row["content"] = line
+            selected.append(i)
+            remaining -= len(line.encode()) + 1
+            if remaining < 32:
+                break
+    elif u_rows and rem_budget >= 64:
         n = len(u_rows)
         dated_docs = [str(r["dated_content"] or r["content"]) for r in u_rows]
-        lex_dated = score_word_bm25(query, dated_docs)
-        char_s = score_char_bm25(query, dated_docs)
+        rank_query = cyrillic_to_latin(query)
+        rank_docs = [cyrillic_to_latin(doc) for doc in dated_docs]
+        lex_dated = score_word_bm25(rank_query, rank_docs)
+        char_s = score_char_bm25(rank_query, rank_docs)
+        # Keep semantic-only native hits eligible even with no shared query terms.
+        for i, binding in bindings.items():
+            lex_dated[i] = max(lex_dated[i], 1.0 / (binding.rank + 2))
         sem = np.zeros(n, dtype=np.float64)
 
         if query_multivec is not None:
@@ -674,8 +886,35 @@ def recall_dual_loop(
             is_user=is_user,
             budget=rem_budget,
         )
-        chosen_unit_ids = [int(u_rows[i]["id"]) for i in selected]
+    else:
+        selected = []
+
+    if selected:
+        chosen_unit_ids = [int(u_rows[i]["id"]) for i in selected if i not in bindings]
         verb_lines = [str(u_rows[i]["content"]) for i in selected]
+        packet_offset = len(prof_header + obs_header + verb_header) + sum(
+            len(line) + 1 for line in (*prof_lines, *obs_lines)
+        )
+        for i, line in zip(selected, verb_lines, strict=True):
+            if i in bindings:
+                binding = bindings[i]
+                src, start, prefix = binding.source, binding.start, binding.prefix
+                quote_len = len(line) - len(prefix)
+                citations.append(
+                    TranscriptCitation(
+                        binding.frame_id,
+                        src.event_id,
+                        src.revision,
+                        src.message_id,
+                        src.participant_id,
+                        src.source_ref,
+                        src.span_start + start,
+                        src.span_start + start + quote_len,
+                        packet_offset + len(prefix),
+                        packet_offset + len(line),
+                    )
+                )
+            packet_offset += len(line) + 1
 
     parts: list[str] = []
     if prof_lines:
@@ -694,5 +933,6 @@ def recall_dual_loop(
         observation_ids=tuple(obs_ids),
         profile_keys=tuple(prof_keys),
         bytes_used=len(packet.encode("utf-8")),
-        stage1_candidates=stage1_count,
+        stage1_candidates=stage1_count + native_count,
+        citations=tuple(citations),
     )

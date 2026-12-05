@@ -350,6 +350,7 @@ class _Operations:
         include_profile: bool = True,
         obs_fraction: float = 0.55,
         include_superseded: bool = False,
+        source_limit: int | None = None,
         scope: Any = None,
     ) -> _Spec[TranscriptRecallResponse]:
         return self._spec(
@@ -364,6 +365,7 @@ class _Operations:
                 "include_profile": include_profile,
                 "obs_fraction": obs_fraction,
                 "include_superseded": include_superseded,
+                **({"source_limit": source_limit} if source_limit is not None else {}),
             },
         )
 
@@ -814,6 +816,9 @@ class AsyncGluoMemClient(_Transport):
 
     async def recall(self, query: str, **kwargs: Any) -> RecallResponse:
         return await self._asend(self._ops.recall(query, **kwargs))
+
+    async def recall_dual_loop(self, query: str, **kwargs: Any) -> TranscriptRecallResponse:
+        return await self._asend(self._ops.recall_dual_loop(query, **kwargs))
 
     async def search_outbox(self, query: str, **kwargs: Any) -> OutboxSearchResponse:
         return await self._asend(self._ops.search_outbox(query, **kwargs))
@@ -1762,6 +1767,7 @@ class EmbeddedMemoryClient:
         include_profile: bool = True,
         obs_fraction: float = 0.55,
         include_superseded: bool = False,
+        source_limit: int | None = None,
         scope: Any = None,
     ) -> TranscriptRecallResponse:
         from gluomem.search.transcript_store import recall_dual_loop
@@ -1775,19 +1781,15 @@ class EmbeddedMemoryClient:
                 scope=eff_scope,
                 max_bytes=max_bytes,
                 query_multivec=query_multivec,
+                frame_search=self.search,
                 include_observations=include_observations,
                 include_profile=include_profile,
                 obs_fraction=obs_fraction,
                 include_superseded=include_superseded,
+                source_limit=source_limit,
             )
-            return TranscriptRecallResponse(
-                packet=res.packet,
-                unit_ids=list(res.unit_ids),
-                observation_ids=list(res.observation_ids),
-                profile_keys=list(res.profile_keys),
-                bytes_used=res.bytes_used,
-                stage1_candidates=res.stage1_candidates,
-                latency_ms=round((time.perf_counter() - started) * 1000, 3),
+            return TranscriptRecallResponse.model_validate(
+                {**asdict(res), "latency_ms": round((time.perf_counter() - started) * 1000, 3)}
             )
 
         return self._call(_op)
