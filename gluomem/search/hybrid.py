@@ -7,12 +7,14 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from functools import partial
 
+import numpy as np
+
 from gluomem.config.app_config import (
     AppConfig,
     reranker_calibration_id,
 )
 from gluomem.context.working_memory import estimate_tokens
-from gluomem.embedding.base import Embedder, embed_query_text
+from gluomem.embedding.base import Embedder, QueryTokenEncoder, embed_query_text
 from gluomem.embedding.compat import bind_embedder
 from gluomem.embedding.reranker import Reranker
 from gluomem.frames.eligibility import is_recall_eligible
@@ -30,7 +32,7 @@ from gluomem.storage.backend import FtsStore, VectorStore
 from gluomem.storage.db import MindDB
 from gluomem.storage.event_window import EventWindow
 from gluomem.storage.postgres_backend import PgTsVectorStore, PgVectorStore
-from gluomem.storage.scope import MemoryKind, MemoryScope, resolve_scope
+from gluomem.storage.scope import MemoryKind, MemoryScope, resolve_scope, scope_sql
 from gluomem.storage.sqlite_backend import SqliteFts5Store
 from gluomem.storage.sqlite_vec import SqliteVecStore
 from gluomem.timeutil import Clock, now_iso, parse_utc, to_storage, utc_key, utc_now
@@ -219,6 +221,7 @@ class HybridSearch:
         kinds: Sequence[MemoryKind] | None = None,
         token_budget: int | None = None,
         include_sources: bool = False,
+        query_vector: np.ndarray | None = None,
     ) -> SearchResult:
         """Run a hybrid BM25 + vector search and return a :class:`SearchResult`."""
         cfg = self._cfg
@@ -240,6 +243,7 @@ class HybridSearch:
             until=until,
             profile=prof_name,
             kinds=kinds,
+            query_vector=query_vector,
         )
         hits: list[SearchHit] = []
         for row in pool.rows:
@@ -332,6 +336,33 @@ class HybridSearch:
             abstention=decision,
         )
 
+    def focused_frame_ids(self, query: str, *, scope: MemoryScope, limit: int) -> list[int]:
+        """Reorder a scoped hybrid shortlist if its entire token index is available."""
+        from gluomem.search.late_interaction import QuantizedMultiVector, cpu_maxsim_rerank_int8
+
+        mean, tokens = (
+            self._embedder.encode_for_search(query)
+            if isinstance(self._embedder, QueryTokenEncoder)
+            else (None, None)
+        )
+        hits = self.search(query, scope=scope, limit=limit, query_vector=mean).hits
+        ids = [hit.frame.id for hit in hits]
+        if not ids or tokens is None:
+            return ids
+        marks = ",".join("?" for _ in ids)
+        rows = self._db.backend.fetchall(
+            "SELECT v.frame_id, v.multivec_blob FROM frame_token_vectors v "
+            "JOIN memory_frames f ON f.id = v.frame_id "
+            f"WHERE {scope_sql('f')} AND v.frame_id IN ({marks})",
+            (*scope.as_tuple(), *ids),
+        )
+        if len(rows) != len(ids):
+            return ids
+        blobs = {int(r["frame_id"]): r["multivec_blob"] for r in rows}
+        docs = [QuantizedMultiVector.from_bytes(bytes(blobs[i])) for i in ids]
+        scores = cpu_maxsim_rerank_int8(tokens, docs)
+        return [ids[i] for i in np.argsort(-scores, kind="stable")]
+
     def search_with_outbox(
         self,
         query: str,
@@ -385,6 +416,7 @@ class HybridSearch:
         until: str | None = None,
         profile: str | None = None,
         kinds: Sequence[MemoryKind] | None = None,
+        query_vector: np.ndarray | None = None,
     ) -> CandidatePool:
         """Retrieve raw features using runtime scope, eligibility and logical time."""
         cfg = self._cfg
@@ -405,7 +437,13 @@ class HybridSearch:
             query, fetch, scope=scope, now_iso=now_str, kinds=kinds, event_window=event_window
         )
         vec_ids = self._vec_lane(
-            query, fetch, scope=scope, now_iso=now_str, kinds=kinds, event_window=event_window
+            query,
+            fetch,
+            scope=scope,
+            now_iso=now_str,
+            kinds=kinds,
+            event_window=event_window,
+            query_vector=query_vector,
         )
         fts_ranks = {fid: rank for rank, fid in enumerate(fts_ids)}
         vec_ranks = {fid: rank for rank, fid in enumerate(vec_ids)}
@@ -595,13 +633,14 @@ class HybridSearch:
         now_iso: str | None = None,
         kinds: Sequence[MemoryKind] | None = None,
         event_window: EventWindow | None = None,
+        query_vector: np.ndarray | None = None,
     ) -> list[int]:
         """Vector lane: chunk-level KNN primary, supplemented by whole-frame KNN."""
         s = resolve_scope(scope, default=self._scope)
         fetch = int(lane_fetch)
         if fetch <= 0:
             return []
-        qvec = embed_query_text(self._embedder, query)
+        qvec = query_vector if query_vector is not None else embed_query_text(self._embedder, query)
         chunk_search = self._chunks_vec.search
         if event_window is not None and isinstance(
             self._chunks_vec, (SqliteVecStore, PgVectorStore)

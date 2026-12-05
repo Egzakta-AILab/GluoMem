@@ -18,6 +18,7 @@ from gluomem.search.evolved_ranker import (
 )
 from gluomem.search.late_interaction import (
     QuantizedMultiVector,
+    TopKMultiVectorEncoder,
     cpu_maxsim_rerank_int8,
     cpu_maxsim_score_int8,
     normalize_maxsim_scores,
@@ -57,6 +58,25 @@ def test_int8_multivector_roundtrip_and_accuracy():
     assert batch[0] == pytest.approx(approx, abs=1e-5)
 
 
+def test_topk_frame_vectors_use_role_specific_normalized_means(tmp_path, monkeypatch):
+    snapshot = tmp_path / ("a" * 40)
+    snapshot.mkdir()
+    (snapshot / "config.json").write_text("{}")
+    encoder = TopKMultiVectorEncoder(snapshot, dim=64)
+    doc_tokens = np.eye(64, dtype=np.float32)[:2]
+    query_tokens = np.eye(64, dtype=np.float32)[2:3]
+    monkeypatch.setattr(
+        encoder,
+        "encode_documents",
+        lambda texts: [quantize_token_matrix(doc_tokens) for _ in texts],
+    )
+    monkeypatch.setattr(encoder, "encode_query", lambda _: query_tokens)
+    assert encoder.embed_batch([]) == []
+    assert np.allclose(encoder.embed("sample")[:2], [2**-0.5] * 2)
+    assert np.array_equal(encoder.embed_query("sample"), query_tokens[0])
+    assert encoder.fingerprint.revision == snapshot.name
+
+
 def test_normalize_maxsim_scores():
     normed = normalize_maxsim_scores(np.array([0.4, 0.6, 0.8]))
     assert normed.tolist() == pytest.approx([0.0, 0.5, 1.0])
@@ -76,6 +96,8 @@ def test_resolved_dates_en_and_sr():
     sr_cyr = extract_resolved_dates("Био сам јуче у Београду, а сутра путујем.", anchor)
     assert "2023-05-07" in sr_cyr
     assert "2023-05-09" in sr_cyr
+    assert "2023-05-05" in extract_resolved_dates("Предали смо мапу прошлог петка.", anchor)
+    assert parse_query_intent("Када је Ана предала мапу?").is_temporal
 
     anchored = build_dated_index_text("[2023-05-08] Marko: Putovao sam juče.")
     assert "2023-05-07" in anchored

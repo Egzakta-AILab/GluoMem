@@ -26,6 +26,8 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
+from gluomem.search.multilingual import cyrillic_to_latin
+
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
@@ -95,10 +97,12 @@ _WEEKDAYS = {
     "monday": 0,
     "mon": 0,
     "ponedeljak": 0,
+    "ponedeljka": 0,
     "понедељак": 0,
     "tuesday": 1,
     "tue": 1,
     "utorak": 1,
+    "utorka": 1,
     "уторак": 1,
     "wednesday": 2,
     "wed": 2,
@@ -109,14 +113,18 @@ _WEEKDAYS = {
     "thu": 3,
     "cetvrtak": 3,
     "četvrtak": 3,
+    "četvrtka": 3,
+    "cetvrtka": 3,
     "четвртак": 3,
     "friday": 4,
     "fri": 4,
     "petak": 4,
+    "petka": 4,
     "петак": 4,
     "saturday": 5,
     "sat": 5,
     "subota": 5,
+    "subote": 5,
     "субота": 5,
     "sunday": 6,
     "sun": 6,
@@ -154,7 +162,8 @@ _REL_OFFSET_RE = re.compile(
 _LAST_NEXT_UNIT_RE = re.compile(
     r"\b(last|next|this|past|upcoming|prošl\w*|prosl\w*|naredn\w*|sledeć\w*|sledec\w*)\s+"
     r"(monday|tuesday|wednesday|thursday|friday|saturday|sunday|week|month|year|"
-    r"weekend|nedelj\w*|mesec\w*|godin\w*|petak|ponedeljak|utorak|sred\w*|četvrtak|subot\w*)\b",
+    r"weekend|nedelj\w*|mesec\w*|godin\w*|petak|petka|ponedeljak|ponedeljka|utorak|utorka|"
+    r"sred\w*|[čc]etvrtak|[čc]etvrtka|subot\w*)\b",
     re.IGNORECASE,
 )
 _EXPLICIT_DATE_RE = re.compile(
@@ -287,7 +296,7 @@ def extract_resolved_dates(text: str, anchor: date | None) -> tuple[str, ...]:
     """Deterministically resolve relative EN/SR temporal phrases against ``anchor``."""
     if anchor is None:
         return ()
-    low = text.casefold()
+    low = cyrillic_to_latin(text).casefold()
     out: list[str] = []
 
     def add(d: date) -> None:
@@ -380,10 +389,12 @@ class QueryIntent:
 
 
 def parse_query_intent(query: str) -> QueryIntent:
+    normalized = cyrillic_to_latin(query)
     return QueryIntent(
-        is_temporal=bool(_TEMPORAL_QUERY_RE.search(query)) or bool(_EXPLICIT_DATE_RE.search(query)),
-        is_preference=bool(_PREF_QUERY_RE.search(query)),
-        is_historical=bool(_HISTORY_QUERY_RE.search(query)),
+        is_temporal=bool(_TEMPORAL_QUERY_RE.search(normalized))
+        or bool(_EXPLICIT_DATE_RE.search(query)),
+        is_preference=bool(_PREF_QUERY_RE.search(normalized)),
+        is_historical=bool(_HISTORY_QUERY_RE.search(normalized)),
         has_explicit_date=bool(_EXPLICIT_DATE_RE.search(query)),
         entities=extract_entities(query),
     )

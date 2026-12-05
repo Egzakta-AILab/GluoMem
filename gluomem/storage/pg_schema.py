@@ -471,6 +471,17 @@ def build_metadata(dim: int = 384) -> sa.MetaData:
         sa.Column("mean_vec_blob", sa.LargeBinary, nullable=True),
         sa.Column("multivec_blob", sa.LargeBinary, nullable=False),
     )
+    table(
+        "frame_token_vectors",
+        sa.Column(
+            "frame_id",
+            sa.BigInteger,
+            sa.ForeignKey("memory_frames.id", ondelete="CASCADE"),
+            primary_key=True,
+            autoincrement=False,
+        ),
+        sa.Column("multivec_blob", sa.LargeBinary, nullable=False),
+    )
     d_obs = table(
         "distilled_observations",
         ident(),

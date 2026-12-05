@@ -219,8 +219,9 @@ def load_recall_sources(
     scope: MemoryScope,
     now_key: str,
     historical: bool = False,
+    all_witnesses: bool = False,
 ) -> dict[int, list[RecallSource]]:
-    """Return at most one witness-checked passage per eligible frame."""
+    """Return a representative verified passage, or all witnesses for transcript recall."""
     if not frame_ids:
         return {}
     ids = ",".join("?" for _ in frame_ids)
@@ -232,8 +233,9 @@ def load_recall_sources(
         constraint=f" AND p.frame_id IN ({ids})",
         constraint_params=frame_ids,
         historical=historical,
+        per_frame=not all_witnesses,
     ):
-        sources.setdefault(fid, [source])
+        sources.setdefault(fid, []).append(source)
     return sources
 
 

@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any, Literal, assert_never
 import numpy as np
 
 from gluomem.config.app_config import AppConfig, ChunkingConfig, LifecycleConfig
-from gluomem.embedding.base import Embedder, assert_dim
+from gluomem.embedding.base import Embedder, FrameTokenEncoder, assert_dim
 from gluomem.embedding.chunker import Chunk, chunk
 from gluomem.embedding.compat import bind_embedder, write_fingerprint
 from gluomem.embedding.fingerprint import EmbedderFingerprint, fingerprint_of
@@ -158,6 +158,13 @@ class _PreparedIndex:
     frame_vec: np.ndarray
     chunks: list[Chunk]
     chunk_vecs: list[np.ndarray]
+    token_blob: bytes | None = None
+
+
+def _frame_vectors(embedder: Embedder, text: str) -> tuple[np.ndarray, bytes | None]:
+    if isinstance(embedder, FrameTokenEncoder):
+        return embedder.encode_for_frame(text)
+    return embedder.embed(text), None
 
 
 class FrameStore:
@@ -237,7 +244,7 @@ class FrameStore:
             if frame.status not in ("active", "candidate"):
                 continue
             text = frame.indexable_text
-            fvec = embedder.embed(text)
+            fvec, token_blob = _frame_vectors(embedder, text)
             assert_dim(fvec, embedder.dim)
             chunks = _chunk_text(text, cfg)
             if len(chunks) == 1 and chunks[0].content == text and fvec is not None:
@@ -254,7 +261,7 @@ class FrameStore:
             prepared.append(
                 (
                     frame.id,
-                    _PreparedIndex(text=text, frame_vec=fvec, chunks=chunks, chunk_vecs=cvecs),
+                    _PreparedIndex(text, fvec, chunks, cvecs, token_blob),
                 )
             )
 
@@ -285,12 +292,18 @@ class FrameStore:
                 for (cid,) in chunk_rows:
                     db.chunk_vec.delete(int(cid), commit=False)
                 db.frame_vec.delete(fid, commit=False)
+                db.backend.execute("DELETE FROM frame_token_vectors WHERE frame_id = ?", (fid,))
                 db.fts.delete(fid, commit=False)
                 db.backend.execute(
                     "DELETE FROM memory_frame_chunks WHERE frame_id = ?",
                     (fid,),
                 )
             for fid, prep in prepared:
+                if prep.token_blob is not None:
+                    db.backend.execute(
+                        "INSERT INTO frame_token_vectors(frame_id, multivec_blob) VALUES (?, ?)",
+                        (fid, prep.token_blob),
+                    )
                 db.fts.upsert(fid, prep.text, commit=False)
                 db.frame_vec.add(fid, prep.frame_vec, commit=False)
                 for idx, (ch, cvec) in enumerate(zip(prep.chunks, prep.chunk_vecs, strict=True)):
@@ -1017,7 +1030,7 @@ class FrameStore:
 
     def _prepare_index(self, text: str) -> _PreparedIndex:
         """Compute embeddings outside any DB transaction."""
-        frame_vec = self._embedder.embed(text)
+        frame_vec, token_blob = _frame_vectors(self._embedder, text)
         assert_dim(frame_vec, self._embedder.dim)
         chunks = _chunk_text(text, self._chunking)
         if len(chunks) == 1 and chunks[0].content == text and frame_vec is not None:
@@ -1036,12 +1049,21 @@ class FrameStore:
             frame_vec=frame_vec,
             chunks=chunks,
             chunk_vecs=chunk_vecs,
+            token_blob=token_blob,
         )
 
     def _write_index(self, frame_id: int, prepared: _PreparedIndex) -> None:
         """Replace FTS, frame vec, and chunk rows inside the active transaction."""
         self._index_fts(frame_id, prepared.text)
         self._index_frame_vec(frame_id, prepared.frame_vec)
+        if prepared.token_blob is None:
+            self._backend.execute("DELETE FROM frame_token_vectors WHERE frame_id = ?", (frame_id,))
+        else:
+            self._backend.execute(
+                "INSERT INTO frame_token_vectors(frame_id, multivec_blob) VALUES (?, ?) "
+                "ON CONFLICT(frame_id) DO UPDATE SET multivec_blob = excluded.multivec_blob",
+                (frame_id, prepared.token_blob),
+            )
         self._index_chunks(frame_id, prepared.chunks, prepared.chunk_vecs)
 
     def _index_fts(self, frame_id: int, text: str) -> None:
@@ -1085,6 +1107,7 @@ class FrameStore:
         self._delete_chunk_vecs(frame_id, commit=False)
         self._fts.delete(frame_id, commit=False)
         self._frames_vec.delete(frame_id, commit=False)
+        self._backend.execute("DELETE FROM frame_token_vectors WHERE frame_id = ?", (frame_id,))
         self._backend.execute(
             "DELETE FROM memory_frame_chunks WHERE frame_id = ?",
             (frame_id,),

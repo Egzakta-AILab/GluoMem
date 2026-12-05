@@ -410,6 +410,11 @@ CREATE INDEX IF NOT EXISTS idx_transcript_units_scope_status
 CREATE INDEX IF NOT EXISTS idx_transcript_units_event
     ON transcript_units(source_event_id);
 
+CREATE TABLE IF NOT EXISTS frame_token_vectors (
+    frame_id INTEGER PRIMARY KEY REFERENCES memory_frames(id) ON DELETE CASCADE,
+    multivec_blob BLOB NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS transcript_unit_vec (
     unit_id       INTEGER PRIMARY KEY REFERENCES transcript_units(id) ON DELETE CASCADE,
     dim           INTEGER NOT NULL,

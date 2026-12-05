@@ -1,4 +1,4 @@
-"""End-to-end tests for GluoMem v6 incremental transcript store, Dual-Loop recall & zero-resurrection purge."""
+"""Test v6 incremental transcripts, dual-loop recall and retraction."""
 
 from __future__ import annotations
 
@@ -42,6 +42,45 @@ def _insert_source_event(
             f"hash-{event_id}",
         ),
     )
+
+
+def test_large_scope_fts_shortlist_applies_scope_before_limit(mind_db):
+    local = MemoryScope("org", "user", "local")
+    foreign = MemoryScope("org", "user", "other")
+    for scope, texts in (
+        (foreign, ["private keyword"] * 600),
+        (local, ["background"] * 512 + ["local keyword witness"]),
+    ):
+        eid = _insert_source_event(
+            mind_db, scope=scope, event_id="event", source_ref="record", content="source"
+        )
+        upsert_transcript_units(
+            mind_db.backend,
+            [TranscriptUnitInput(eid, i, t) for i, t in enumerate(texts)],
+            scope=scope,
+        )
+    statements: list[str] = []
+    mind_db.conn.set_trace_callback(statements.append)
+    try:
+        packet = recall_dual_loop(mind_db.backend, "keyword missing", scope=local, stage1_k=32)
+    finally:
+        mind_db.conn.set_trace_callback(None)
+    assert "local keyword witness" in packet.packet
+    assert "private" not in packet.packet
+    # Exercise both the initial intersection and its union fallback. A correlated
+    # lookup makes FTS run once per scoped row for rare or absent terms.
+    matches = [s for s in statements if s.startswith("SELECT u.id FROM transcript_units u ")]
+    assert len(matches) == 2
+    for statement in matches:
+        plan = [row["detail"] for row in mind_db.fetchall("EXPLAIN QUERY PLAN " + statement)]
+        assert any("LIST SUBQUERY" in step for step in plan)
+        assert all("CORRELATED" not in step for step in plan)
+        assert mind_db.scalar(statement) in (
+            None,
+            mind_db.scalar(
+                "SELECT id FROM transcript_units WHERE content = 'local keyword witness'"
+            ),
+        )
 
 
 def test_v6_dual_loop_scope_isolation_and_zero_resurrection_on_retract(tmp_path):

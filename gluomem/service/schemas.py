@@ -234,3 +234,10 @@ class TranscriptRecallRequest(_Req):
     include_profile: bool = True
     obs_fraction: float = Field(default=0.55, ge=0.0, le=1.0)
     include_superseded: bool = False
+    source_limit: int | None = Field(default=None, ge=1, le=32, strict=True)
+
+    @model_validator(mode="after")
+    def focused_current_only(self) -> TranscriptRecallRequest:
+        if self.source_limit is not None and self.include_superseded:
+            raise ValueError("Focused source lookup requires current evidence")
+        return self

@@ -320,10 +320,10 @@ def test_mcp_2026_07_28_and_extended_toolpack(tmp_path: Path) -> None:
             include_extended_tools=True,
             require_forget_confirmation=True,
         )
-        assert len(ext_pack.openai_tools()) == 10
-        assert len(ext_pack.anthropic_tools()) == 10
-        assert len(ext_pack.mcp_tools()) == 10
-        assert len(ext_pack.as_callables()) == 10
+        assert len(ext_pack.openai_tools()) == 11
+        assert len(ext_pack.anthropic_tools()) == 11
+        assert len(ext_pack.mcp_tools()) == 11
+        assert len(ext_pack.as_callables()) == 11
 
         # Seed pinned L0 preference, candidate review item, procedure, working state, async job
         pref = client.ingest_event(
