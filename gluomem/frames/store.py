@@ -116,7 +116,7 @@ class BCorrection:
 
 @dataclass(frozen=True)
 class IndexState:
-    """Readiness of a single frame's FTS, vector, and chunk projections."""
+    """Readiness of a single frame's FTS, vector, chunk, and token projections."""
 
     frame_id: int
     fts_current: bool
@@ -124,6 +124,10 @@ class IndexState:
     chunks: int
     expected_chunks: int
     chunk_vecs: int
+    frame_token_vec: int = 0
+    expected_frame_token_vec: int = 0
+    chunk_token_vecs: int = 0
+    expected_chunk_token_vecs: int = 0
 
     @property
     def ready(self) -> bool:
@@ -132,6 +136,8 @@ class IndexState:
             and self.frame_vec == 1
             and self.chunks == self.expected_chunks
             and self.chunk_vecs == self.expected_chunks
+            and self.frame_token_vec == self.expected_frame_token_vec
+            and self.chunk_token_vecs == self.expected_chunk_token_vecs
         )
 
 
@@ -159,12 +165,28 @@ class _PreparedIndex:
     chunks: list[Chunk]
     chunk_vecs: list[np.ndarray]
     token_blob: bytes | None = None
+    chunk_token_blobs: tuple[bytes | None, ...] = ()
 
 
 def _frame_vectors(embedder: Embedder, text: str) -> tuple[np.ndarray, bytes | None]:
     if isinstance(embedder, FrameTokenEncoder):
         return embedder.encode_for_frame(text)
     return embedder.embed(text), None
+
+
+def _frame_vectors_batch(
+    embedder: Embedder, texts: list[str], *, include_tokens: bool
+) -> tuple[list[np.ndarray], tuple[bytes | None, ...]]:
+    if not texts:
+        return [], ()
+    if include_tokens and isinstance(embedder, FrameTokenEncoder):
+        batch_fn = getattr(embedder, "encode_for_frames", None)
+        if batch_fn is not None:
+            pairs: list[tuple[np.ndarray, bytes | None]] = batch_fn(texts)
+        else:
+            pairs = [embedder.encode_for_frame(t) for t in texts]
+        return [v for v, _ in pairs], tuple(b for _, b in pairs)
+    return embedder.embed_batch(texts), ()
 
 
 class FrameStore:
@@ -249,8 +271,11 @@ class FrameStore:
             chunks = _chunk_text(text, cfg)
             if len(chunks) == 1 and chunks[0].content == text and fvec is not None:
                 cvecs = [fvec]
+                ctokens: tuple[bytes | None, ...] = ()
             else:
-                cvecs = embedder.embed_batch([c.content for c in chunks])
+                cvecs, ctokens = _frame_vectors_batch(
+                    embedder, [c.content for c in chunks], include_tokens=token_blob is not None
+                )
                 if len(cvecs) != len(chunks):
                     raise RuntimeError(
                         f"embed_batch returned {len(cvecs)} vectors for "
@@ -261,7 +286,7 @@ class FrameStore:
             prepared.append(
                 (
                     frame.id,
-                    _PreparedIndex(text, fvec, chunks, cvecs, token_blob),
+                    _PreparedIndex(text, fvec, chunks, cvecs, token_blob, ctokens),
                 )
             )
 
@@ -314,6 +339,15 @@ class FrameStore:
                         (fid, idx, ch.content, ch.char_start, ch.char_end),
                     )
                     db.chunk_vec.add(cid, cvec, commit=False)
+                    ctok = (
+                        prep.chunk_token_blobs[idx] if idx < len(prep.chunk_token_blobs) else None
+                    )
+                    if ctok is not None:
+                        db.backend.execute(
+                            "INSERT INTO chunk_token_vectors(chunk_id, multivec_blob) "
+                            "VALUES (?, ?)",
+                            (cid, ctok),
+                        )
             write_fingerprint(db, fp)
         return cls(db, embedder=embedder, chunking=cfg)
 
@@ -976,6 +1010,32 @@ class FrameStore:
         chunk_ids = [int(r["id"]) for r in chunk_rows]
         chunk_vec_count = self._chunks_vec.count_by_ids(chunk_ids)
 
+        expects_tokens = isinstance(self._embedder, FrameTokenEncoder) and bool(
+            getattr(self._embedder, "indexes_token_vectors", False)
+        )
+        frame_token_vec = int(
+            self._backend.scalar(
+                "SELECT COUNT(*) FROM frame_token_vectors WHERE frame_id = ?", (frame_id,)
+            )
+            or 0
+        )
+        chunk_token_vecs = 0
+        if chunk_ids:
+            marks = ",".join("?" for _ in chunk_ids)
+            chunk_token_vecs = int(
+                self._backend.scalar(
+                    f"SELECT COUNT(*) FROM chunk_token_vectors WHERE chunk_id IN ({marks})",
+                    chunk_ids,
+                )
+                or 0
+            )
+        expected_frame_token_vec = 1 if expects_tokens else frame_token_vec
+        expected_chunk_token_vecs = (
+            expected_chunks
+            if (expects_tokens and expected_chunks > 1)
+            else (0 if expects_tokens else chunk_token_vecs)
+        )
+
         return IndexState(
             frame_id=frame_id,
             fts_current=fts_current,
@@ -983,6 +1043,10 @@ class FrameStore:
             chunks=len(chunk_ids),
             expected_chunks=expected_chunks,
             chunk_vecs=chunk_vec_count,
+            frame_token_vec=frame_token_vec,
+            expected_frame_token_vec=expected_frame_token_vec,
+            chunk_token_vecs=chunk_token_vecs,
+            expected_chunk_token_vecs=expected_chunk_token_vecs,
         )
 
     def ensure_indexed(self, frame: Frame, *, prepared: _PreparedIndex | None = None) -> bool:
@@ -1035,8 +1099,11 @@ class FrameStore:
         chunks = _chunk_text(text, self._chunking)
         if len(chunks) == 1 and chunks[0].content == text and frame_vec is not None:
             chunk_vecs = [frame_vec]
+            chunk_token_blobs: tuple[bytes | None, ...] = ()
         else:
-            chunk_vecs = self._embedder.embed_batch([c.content for c in chunks])
+            chunk_vecs, chunk_token_blobs = _frame_vectors_batch(
+                self._embedder, [c.content for c in chunks], include_tokens=token_blob is not None
+            )
             if len(chunk_vecs) != len(chunks):
                 raise RuntimeError(
                     f"embed_batch returned {len(chunk_vecs)} vectors for "
@@ -1050,6 +1117,7 @@ class FrameStore:
             chunks=chunks,
             chunk_vecs=chunk_vecs,
             token_blob=token_blob,
+            chunk_token_blobs=chunk_token_blobs,
         )
 
     def _write_index(self, frame_id: int, prepared: _PreparedIndex) -> None:
@@ -1064,7 +1132,9 @@ class FrameStore:
                 "ON CONFLICT(frame_id) DO UPDATE SET multivec_blob = excluded.multivec_blob",
                 (frame_id, prepared.token_blob),
             )
-        self._index_chunks(frame_id, prepared.chunks, prepared.chunk_vecs)
+        self._index_chunks(
+            frame_id, prepared.chunks, prepared.chunk_vecs, prepared.chunk_token_blobs
+        )
 
     def _index_fts(self, frame_id: int, text: str) -> None:
         self._fts.upsert(frame_id, text, commit=False)
@@ -1074,7 +1144,11 @@ class FrameStore:
         self._frames_vec.add(frame_id, vec, commit=False)
 
     def _index_chunks(
-        self, frame_id: int, chunks: list[Chunk], chunk_vecs: list[np.ndarray]
+        self,
+        frame_id: int,
+        chunks: list[Chunk],
+        chunk_vecs: list[np.ndarray],
+        chunk_token_blobs: tuple[bytes | None, ...] = (),
     ) -> None:
         self._delete_chunk_vecs(frame_id, commit=False)
         self._backend.execute(
@@ -1089,6 +1163,12 @@ class FrameStore:
                 (frame_id, idx, ch.content, ch.char_start, ch.char_end),
             )
             self._chunks_vec.add(chunk_id, vec, commit=False)
+            ctok = chunk_token_blobs[idx] if idx < len(chunk_token_blobs) else None
+            if ctok is not None:
+                self._backend.execute(
+                    "INSERT INTO chunk_token_vectors(chunk_id, multivec_blob) VALUES (?, ?)",
+                    (chunk_id, ctok),
+                )
 
     def _delete_chunk_vecs(self, frame_id: int, *, commit: bool = True) -> None:
         chunk_rows = self._backend.fetchall(

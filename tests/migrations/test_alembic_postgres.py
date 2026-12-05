@@ -63,6 +63,9 @@ def test_migration_cli(command: str, capsys: pytest.CaptureFixture[str]) -> None
             assert "CREATE TABLE transcript_units" in output
             assert "CREATE TABLE transcript_unit_vec" in output
             assert "CREATE TABLE frame_token_vectors" in output
+            assert "CREATE TABLE chunk_token_vectors" in output
+            assert "idx_transcript_units_dated_fts" in output
+            assert "USING gin" in output
             assert "multivec_blob BYTEA NOT NULL" in output
             assert "CREATE TABLE distilled_observations" in output
             assert "CREATE TABLE scope_profiles" in output
@@ -77,6 +80,8 @@ def test_migration_cli(command: str, capsys: pytest.CaptureFixture[str]) -> None
                 "Cannot downgrade while working memory states or procedure metadata exist" in output
             )
             assert "DROP TABLE procedure_metadata;" in output
+            assert "DROP INDEX" in output and "idx_transcript_units_dated_fts" in output
+            assert "DROP TABLE chunk_token_vectors;" in output
             assert "DROP TABLE frame_token_vectors;" in output
             assert "DROP TABLE working_memory_states;" in output
             assert "LOCK TABLE source_event_turns IN ACCESS EXCLUSIVE MODE" in output

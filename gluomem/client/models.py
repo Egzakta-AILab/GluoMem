@@ -308,6 +308,22 @@ class TranscriptCitationModel(_Resp):
     packet_end: int
 
 
+class TranscriptCandidateModel(_Resp):
+    """Factual metadata for a ranked eligible source witness (included or deferred)."""
+
+    frame_id: int
+    event_id: str
+    revision: int
+    source_ref: str
+    participant_id: str | None
+    observed_at: str | None
+    rank: int
+    score: float
+    score_ratio: float
+    included: bool
+    bytes_available: int
+
+
 class TranscriptRecallResponse(_Resp):
     packet: str
     unit_ids: list[int] = Field(default_factory=list)
@@ -316,4 +332,7 @@ class TranscriptRecallResponse(_Resp):
     bytes_used: int
     stage1_candidates: int = 0
     citations: list[TranscriptCitationModel] = Field(default_factory=list)
+    candidates: list[TranscriptCandidateModel] = Field(default_factory=list)
+    deferred_sources: int = 0
+    token_rerank_coverage: float = 0.0
     latency_ms: float = 0.0

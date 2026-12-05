@@ -32,7 +32,7 @@ from gluomem.storage.backend import FtsStore, VectorStore
 from gluomem.storage.db import MindDB
 from gluomem.storage.event_window import EventWindow
 from gluomem.storage.postgres_backend import PgTsVectorStore, PgVectorStore
-from gluomem.storage.scope import MemoryKind, MemoryScope, resolve_scope, scope_sql
+from gluomem.storage.scope import MemoryKind, MemoryScope, eligible_sql, resolve_scope, scope_sql
 from gluomem.storage.sqlite_backend import SqliteFts5Store
 from gluomem.storage.sqlite_vec import SqliteVecStore
 from gluomem.timeutil import Clock, now_iso, parse_utc, to_storage, utc_key, utc_now
@@ -42,7 +42,9 @@ __all__ = [
     "AbstentionDecision",
     "CandidatePool",
     "HybridOutboxSearchResult",
+    "FrameRankOutcome",
     "HybridSearch",
+    "RankedFrameCandidate",
     "SearchCandidate",
     "SearchHit",
     "SearchResult",
@@ -87,6 +89,28 @@ _FTS_OR_STOPWORDS: frozenset[str] = frozenset(
     }
 )
 _STRIP_PUNCT = "?!.,;:'\"()[]{}"
+
+
+@dataclass(frozen=True, slots=True)
+class RankedFrameCandidate:
+    """One ranked frame candidate with optional chunk/token-matched focus coordinates."""
+
+    frame_id: int
+    score: float
+    best_char_start: int | None = None
+    best_char_end: int | None = None
+    best_token_frac: float | None = None
+    token_scored: bool = False
+    token_blob: bytes | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class FrameRankOutcome:
+    """Ranked frame candidates plus query multi-vector and token-rerank coverage."""
+
+    candidates: tuple[RankedFrameCandidate, ...]
+    query_multivec: np.ndarray | None
+    token_rerank_coverage: float
 
 
 @dataclass
@@ -336,32 +360,174 @@ class HybridSearch:
             abstention=decision,
         )
 
-    def focused_frame_ids(self, query: str, *, scope: MemoryScope, limit: int) -> list[int]:
-        """Reorder a scoped hybrid shortlist if its entire token index is available."""
-        from gluomem.search.late_interaction import QuantizedMultiVector, cpu_maxsim_rerank_int8
+    def rank_frames_for_recall(
+        self,
+        query: str,
+        *,
+        scope: MemoryScope,
+        limit: int,
+        query_multivec: np.ndarray | None = None,
+        only_event_ids: frozenset[str] | None = None,
+    ) -> FrameRankOutcome:
+        """Rank a scoped hybrid shortlist with chunk- and frame-level token MaxSim when available.
 
-        mean, tokens = (
-            self._embedder.encode_for_search(query)
-            if isinstance(self._embedder, QueryTokenEncoder)
-            else (None, None)
+        When ``only_event_ids`` is given, resolves active scoped frames for those exact
+        source events directly so targeted follow-up fetches never miss events outside
+        a top-K shortlist. If only a subset of frames carry stored token vectors,
+        unindexed frames retain their original positions while indexed frames reorder
+        strictly among their own occupied slots (no score-scale mixing).
+        """
+        from gluomem.search.late_interaction import (
+            QuantizedMultiVector,
+            cpu_maxsim_score_and_focus_int8,
         )
-        hits = self.search(query, scope=scope, limit=limit, query_vector=mean).hits
-        ids = [hit.frame.id for hit in hits]
-        if not ids or tokens is None:
-            return ids
+
+        mean: np.ndarray | None = None
+        tokens: np.ndarray | None = None
+        if query_multivec is not None:
+            q_arr = np.asarray(query_multivec, dtype=np.float32)
+            if q_arr.ndim == 2 and q_arr.shape[0] > 0:
+                tokens = q_arr
+                q_mean = q_arr.mean(axis=0)
+                if q_mean.shape[0] == self._embedder.dim:
+                    norm = float(np.linalg.norm(q_mean))
+                    if norm > 1e-12:
+                        mean = q_mean / norm
+        elif isinstance(self._embedder, QueryTokenEncoder):
+            mean, tokens = self._embedder.encode_for_search(query)
+
+        if only_event_ids is not None:
+            if not only_event_ids:
+                return FrameRankOutcome((), tokens, 0.0)
+            ev_list = sorted(only_event_ids)
+            ev_marks = ",".join("?" for _ in ev_list)
+            now_key = now_iso()
+            ev_rows = self._db.backend.fetchall(
+                "SELECT DISTINCT p.frame_id FROM memory_provenance p "
+                "JOIN memory_frames f ON f.id = p.frame_id "
+                "JOIN source_events e ON e.id = p.source_event_id "
+                f"WHERE {scope_sql('p')} AND {scope_sql('f')} AND {scope_sql('e')} "
+                f"AND {eligible_sql('f')} AND p.span_verified = 1 "
+                f"AND e.event_id IN ({ev_marks}) "
+                "AND NOT EXISTS ("
+                f"  SELECT 1 FROM source_retractions r "
+                f"  WHERE {scope_sql('r')} AND r.source_ref = e.source_ref"
+                ") AND NOT EXISTS ("
+                f"  SELECT 1 FROM source_events newer "
+                f"  WHERE {scope_sql('newer')} "
+                "  AND newer.event_id = e.event_id AND newer.revision > e.revision"
+                ") ORDER BY p.frame_id ASC LIMIT ?",
+                (
+                    *scope.as_tuple(),
+                    *scope.as_tuple(),
+                    *scope.as_tuple(),
+                    now_key,
+                    *ev_list,
+                    *scope.as_tuple(),
+                    *scope.as_tuple(),
+                    max(1, limit),
+                ),
+            )
+            ids = [int(r["frame_id"]) for r in ev_rows]
+            if not ids:
+                return FrameRankOutcome((), tokens, 0.0)
+            base = [RankedFrameCandidate(fid, 1.0) for fid in ids]
+        else:
+            hits = self.search(query, scope=scope, limit=limit, query_vector=mean).hits
+            if not hits:
+                return FrameRankOutcome((), tokens, 0.0)
+            ids = [hit.frame.id for hit in hits]
+            base = [RankedFrameCandidate(hit.frame.id, float(hit.final)) for hit in hits]
+        if tokens is None or tokens.ndim != 2 or tokens.shape[0] == 0:
+            return FrameRankOutcome(tuple(base), tokens, 0.0)
+
         marks = ",".join("?" for _ in ids)
-        rows = self._db.backend.fetchall(
+        frame_rows = self._db.backend.fetchall(
             "SELECT v.frame_id, v.multivec_blob FROM frame_token_vectors v "
             "JOIN memory_frames f ON f.id = v.frame_id "
             f"WHERE {scope_sql('f')} AND v.frame_id IN ({marks})",
             (*scope.as_tuple(), *ids),
         )
-        if len(rows) != len(ids):
-            return ids
-        blobs = {int(r["frame_id"]): r["multivec_blob"] for r in rows}
-        docs = [QuantizedMultiVector.from_bytes(bytes(blobs[i])) for i in ids]
-        scores = cpu_maxsim_rerank_int8(tokens, docs)
-        return [ids[i] for i in np.argsort(-scores, kind="stable")]
+        frame_blobs = {int(r["frame_id"]): bytes(r["multivec_blob"]) for r in frame_rows}
+
+        chunk_rows = self._db.backend.fetchall(
+            "SELECT c.frame_id, c.char_start, c.char_end, v.multivec_blob "
+            "FROM chunk_token_vectors v "
+            "JOIN memory_frame_chunks c ON c.id = v.chunk_id "
+            "JOIN memory_frames f ON f.id = c.frame_id "
+            f"WHERE {scope_sql('f')} AND c.frame_id IN ({marks}) "
+            "ORDER BY c.frame_id, c.chunk_idx ASC",
+            (*scope.as_tuple(), *ids),
+        )
+        chunks_by_frame: dict[int, list[tuple[int | None, int | None, bytes]]] = {}
+        for r in chunk_rows:
+            chunks_by_frame.setdefault(int(r["frame_id"]), []).append(
+                (
+                    int(r["char_start"]) if r["char_start"] is not None else None,
+                    int(r["char_end"]) if r["char_end"] is not None else None,
+                    bytes(r["multivec_blob"]),
+                )
+            )
+
+        indexed_positions: list[int] = []
+        scored_candidates: list[RankedFrameCandidate] = []
+        scored_scores: list[float] = []
+
+        for pos, fid in enumerate(ids):
+            chunk_entries = chunks_by_frame.get(fid)
+            if chunk_entries:
+                chunk_docs = [QuantizedMultiVector.from_bytes(b) for _, _, b in chunk_entries]
+                if chunk_docs[0].dim <= tokens.shape[1]:
+                    c_scores, c_focus = cpu_maxsim_score_and_focus_int8(tokens, chunk_docs)
+                    best_idx = int(np.argmax(c_scores))
+                    c_start, c_end, c_blob = chunk_entries[best_idx]
+                    best_score = float(c_scores[best_idx])
+                    indexed_positions.append(pos)
+                    scored_scores.append(best_score)
+                    scored_candidates.append(
+                        RankedFrameCandidate(
+                            frame_id=fid,
+                            score=best_score,
+                            best_char_start=c_start,
+                            best_char_end=c_end,
+                            best_token_frac=float(c_focus[best_idx]),
+                            token_scored=True,
+                            token_blob=c_blob,
+                        )
+                    )
+                    continue
+            f_blob = frame_blobs.get(fid)
+            if f_blob is not None:
+                f_doc = QuantizedMultiVector.from_bytes(f_blob)
+                if f_doc.dim <= tokens.shape[1]:
+                    f_scores, f_focus = cpu_maxsim_score_and_focus_int8(tokens, [f_doc])
+                    f_score = float(f_scores[0])
+                    indexed_positions.append(pos)
+                    scored_scores.append(f_score)
+                    scored_candidates.append(
+                        RankedFrameCandidate(
+                            frame_id=fid,
+                            score=f_score,
+                            best_token_frac=float(f_focus[0]),
+                            token_scored=True,
+                            token_blob=f_blob,
+                        )
+                    )
+
+        coverage = len(indexed_positions) / len(ids)
+        if not indexed_positions:
+            return FrameRankOutcome(tuple(base), tokens, 0.0)
+
+        order = np.argsort(-np.asarray(scored_scores, dtype=np.float64), kind="stable")
+        merged = list(base)
+        for slot, idx in zip(indexed_positions, order, strict=True):
+            merged[slot] = scored_candidates[int(idx)]
+        return FrameRankOutcome(tuple(merged), tokens, coverage)
+
+    def focused_frame_ids(self, query: str, *, scope: MemoryScope, limit: int) -> list[int]:
+        """Return scoped frame IDs ranked with token MaxSim when indexed."""
+        outcome = self.rank_frames_for_recall(query, scope=scope, limit=limit)
+        return [c.frame_id for c in outcome.candidates]
 
     def search_with_outbox(
         self,

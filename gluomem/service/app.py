@@ -651,6 +651,9 @@ def create_app(
             include_profile=req.include_profile,
             obs_fraction=req.obs_fraction,
             include_superseded=req.include_superseded,
+            include_candidates=req.include_candidates,
+            exclude_event_ids=req.exclude_event_ids,
+            only_event_ids=req.only_event_ids,
         )
         return TranscriptRecallResponse.model_validate(
             {**asdict(result), "latency_ms": round((time.perf_counter() - started) * 1000, 3)}

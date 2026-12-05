@@ -121,6 +121,18 @@ def test_http_transcript_recall_endpoint_and_sdk(tmp_path):
                     {"message_id": "m2", "role": "user", "participant_id": "Мина", "content": quote}
                 ],
             )
+            sdk.ingest_event(
+                event_id="catalog-update",
+                source_ref="meeting/3",
+                messages=[
+                    {
+                        "message_id": "m3",
+                        "role": "user",
+                        "participant_id": "Лука",
+                        "content": "Нови каталог иде Јелени.",
+                    }
+                ],
+            )
 
             async def read_native():
                 async with AsyncGluoMemClient(
@@ -129,20 +141,32 @@ def test_http_transcript_recall_endpoint_and_sdk(tmp_path):
                     default_scope=scope,
                     transport=httpx.ASGITransport(app=app),
                 ) as async_sdk:
-                    return await async_sdk.recall_dual_loop(
-                        "каталог", max_bytes=2048, source_limit=1
+                    first = await async_sdk.recall_dual_loop(
+                        "каталог", max_bytes=2048, source_limit=1, include_candidates=True
                     )
+                    second = await async_sdk.recall_dual_loop(
+                        "каталог",
+                        max_bytes=2048,
+                        source_limit=1,
+                        exclude_event_ids=[first.citations[0].event_id],
+                    )
+                    return first, second
 
-            native = asyncio.run(read_native())
+            native, followup = asyncio.run(read_native())
             assert native.observation_ids == [] and native.unit_ids == []
-            cite = next(c for c in native.citations if c.event_id == "catalog")
+            assert native.deferred_sources == 1
+            assert len(native.candidates) == 2
+            assert followup.citations[0].event_id != native.citations[0].event_id
+            all_cites = [*native.citations, *followup.citations]
+            cite = next(c for c in all_cites if c.event_id == "catalog")
             assert (cite.participant_id, cite.message_id, cite.source_ref) == (
                 "Мина",
                 "m2",
                 "meeting/2",
             )
+            src_packet = native.packet if cite in native.citations else followup.packet
             assert (
-                native.packet[cite.packet_start : cite.packet_end]
+                src_packet[cite.packet_start : cite.packet_end]
                 == quote[cite.span_start : cite.span_end]
             )
         finally:

@@ -959,9 +959,7 @@ def retract_source(
         if events:
             from gluomem.search.transcript_store import purge_v6_layers_for_source_events
 
-            purge_v6_layers_for_source_events(
-                backend, [int(r["id"]) for r in events], scope=scope
-            )
+            purge_v6_layers_for_source_events(backend, [int(r["id"]) for r in events], scope=scope)
         keys = {f"{r['event_id']}:{r['revision']}" for r in events}
         # Jobs can precede their source_events receipt. Match the scoped envelope
         # as well as receipts, using Python JSON for dialect-independent SQL.

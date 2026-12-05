@@ -22,6 +22,7 @@ from gluomem.storage.scope import (
     eligible_sql,
     kinds_sql,
     resolve_scope,
+    scope_fts_token,
     scope_sql,
 )
 from gluomem.timeutil import now_iso as format_now_iso
@@ -337,8 +338,56 @@ class SqliteBackend:
                         "ON DELETE CASCADE,"
                         "multivec_blob BLOB NOT NULL);"
                     )
-                stmts.append(f"PRAGMA user_version={SQLITE_SCHEMA_VERSION}; COMMIT;")
+                    stmts.append(
+                        "CREATE TABLE IF NOT EXISTS chunk_token_vectors ("
+                        "chunk_id INTEGER PRIMARY KEY REFERENCES memory_frame_chunks(id) "
+                        "ON DELETE CASCADE,"
+                        "multivec_blob BLOB NOT NULL);"
+                    )
+                    stmts.append("DROP TABLE IF EXISTS transcript_units_fts;")
+                    stmts.append(
+                        "CREATE VIRTUAL TABLE IF NOT EXISTS transcript_units_fts USING fts5("
+                        "scope_status, search_content, "
+                        "content_rowid='id', tokenize='unicode61 remove_diacritics 2');"
+                    )
+                stmts.append("COMMIT;")
                 self.conn.executescript("\n".join(stmts))
+                if version < 7:
+                    existing_units = self.conn.execute(
+                        "SELECT id, tenant_id, principal_id, namespace, status, dated_content "
+                        "FROM transcript_units"
+                    ).fetchall()
+                    self.conn.execute("BEGIN IMMEDIATE")
+                    try:
+                        if existing_units:
+                            fts_backfill = []
+                            for r in existing_units:
+                                sc = MemoryScope(
+                                    str(r["tenant_id"]),
+                                    str(r["principal_id"]),
+                                    str(r["namespace"]),
+                                )
+                                fts_backfill.append(
+                                    (
+                                        int(r["id"]),
+                                        f"{scope_fts_token(sc)}_{r['status']}",
+                                        fold_multilingual_text(str(r["dated_content"] or "")),
+                                    )
+                                )
+                            self.conn.executemany(
+                                "INSERT INTO transcript_units_fts("
+                                "rowid, scope_status, search_content"
+                                ") VALUES (?, ?, ?)",
+                                fts_backfill,
+                            )
+                        self.conn.execute(f"PRAGMA user_version={SQLITE_SCHEMA_VERSION}")
+                        self.conn.execute("COMMIT")
+                    except BaseException:
+                        if self.conn.in_transaction:
+                            self.conn.execute("ROLLBACK")
+                        raise
+                else:
+                    self.conn.execute(f"PRAGMA user_version={SQLITE_SCHEMA_VERSION}")
             return
         if version != 0 or tables:
             raise IncompatibleSchemaError(

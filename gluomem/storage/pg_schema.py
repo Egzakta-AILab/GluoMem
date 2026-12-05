@@ -458,6 +458,12 @@ def build_metadata(dim: int = 384) -> sa.MetaData:
     )
     index("idx_transcript_units_scope_status", t_units, *_SCOPE, "status", "event_date")
     index("idx_transcript_units_event", t_units, "source_event_id")
+    sa.Index(
+        "idx_transcript_units_dated_fts",
+        sa.text("to_tsvector('simple', dated_content)"),
+        _table=t_units,
+        postgresql_using="gin",
+    )
     table(
         "transcript_unit_vec",
         sa.Column(
@@ -477,6 +483,17 @@ def build_metadata(dim: int = 384) -> sa.MetaData:
             "frame_id",
             sa.BigInteger,
             sa.ForeignKey("memory_frames.id", ondelete="CASCADE"),
+            primary_key=True,
+            autoincrement=False,
+        ),
+        sa.Column("multivec_blob", sa.LargeBinary, nullable=False),
+    )
+    table(
+        "chunk_token_vectors",
+        sa.Column(
+            "chunk_id",
+            sa.BigInteger,
+            sa.ForeignKey("memory_frame_chunks.id", ondelete="CASCADE"),
             primary_key=True,
             autoincrement=False,
         ),

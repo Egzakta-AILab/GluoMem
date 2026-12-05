@@ -375,7 +375,10 @@ def extract_entities(text: str) -> frozenset[str]:
         tok = m.group(0).strip()
         if tok in _COMMON_CAPS or len(tok) < 2:
             continue
+        folded = cyrillic_to_latin(tok).casefold()
         ents.add(tok.casefold())
+        if folded != tok.casefold():
+            ents.add(folded)
     return frozenset(ents)
 
 

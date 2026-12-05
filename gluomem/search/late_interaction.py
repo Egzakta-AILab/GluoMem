@@ -13,6 +13,7 @@ Provides:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import struct
 from dataclasses import dataclass
@@ -126,6 +127,46 @@ def cpu_maxsim_score_int8(query_unit: np.ndarray, doc: QuantizedMultiVector) -> 
     return float(sims.max(axis=1).mean())
 
 
+def cpu_maxsim_score_and_focus_int8(
+    query_mat: np.ndarray,
+    candidates: list[QuantizedMultiVector],
+    *,
+    dim: int | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute MaxSim scores and normalized [0, 1] matched-token focus positions."""
+    if not candidates:
+        empty = np.zeros(0, dtype=np.float32)
+        return empty, empty
+    eff_dim = dim if dim is not None else candidates[0].dim
+    qv = np.asarray(query_mat, dtype=np.float32)[:, :eff_dim]
+    qnorms = np.linalg.norm(qv, axis=-1, keepdims=True)
+    qv = qv / np.where(qnorms > 1e-8, qnorms, 1.0)
+    scores = np.empty(len(candidates), dtype=np.float32)
+    focus = np.empty(len(candidates), dtype=np.float32)
+    for idx, doc in enumerate(candidates):
+        sims = (qv @ doc.tokens_i8.astype(np.float32).T) * doc.scales_f16.astype(np.float32)[
+            None, :
+        ]
+        best_pos = np.argmax(sims, axis=1)
+        best_vals = sims[np.arange(sims.shape[0]), best_pos]
+        scores[idx] = float(best_vals.mean())
+        n_doc = max(1, sims.shape[1])
+        if n_doc <= 1:
+            focus[idx] = 0.0
+        else:
+            # Weight focus toward the highest-similarity query-to-doc token matches.
+            weights = np.clip(best_vals, 0.0, None)
+            w_sum = float(weights.sum())
+            if w_sum > 1e-8:
+                peak = float(np.max(weights))
+                strong = weights >= peak * 0.75
+                med = float(np.median(best_pos[strong]))
+            else:
+                med = float(np.median(best_pos))
+            focus[idx] = float(np.clip(med / (n_doc - 1), 0.0, 1.0))
+    return scores, focus
+
+
 def cpu_maxsim_rerank_int8(
     query_mat: np.ndarray,
     candidates: list[QuantizedMultiVector],
@@ -133,19 +174,8 @@ def cpu_maxsim_rerank_int8(
     dim: int | None = None,
 ) -> np.ndarray:
     """Vectorized pure-CPU MaxSim scoring over a Stage-1 shortlist of int8 multi-vectors."""
-    if not candidates:
-        return np.zeros(0, dtype=np.float32)
-    eff_dim = dim if dim is not None else candidates[0].dim
-    qv = np.asarray(query_mat, dtype=np.float32)[:, :eff_dim]
-    qnorms = np.linalg.norm(qv, axis=-1, keepdims=True)
-    qv = qv / np.where(qnorms > 1e-8, qnorms, 1.0)
-    out = np.empty(len(candidates), dtype=np.float32)
-    for idx, doc in enumerate(candidates):
-        sims = (qv @ doc.tokens_i8.astype(np.float32).T) * doc.scales_f16.astype(np.float32)[
-            None, :
-        ]
-        out[idx] = float(sims.max(axis=1).mean())
-    return out
+    scores, _ = cpu_maxsim_score_and_focus_int8(query_mat, candidates, dim=dim)
+    return scores
 
 
 def normalize_maxsim_scores(raw: np.ndarray) -> np.ndarray:
@@ -215,15 +245,28 @@ class TopKMultiVectorEncoder:
         return self._dim
 
     @property
+    def indexes_token_vectors(self) -> bool:
+        return self._index_token_vectors
+
+    @property
     def fingerprint(self) -> EmbedderFingerprint:
         from gluomem.embedding.fingerprint import EmbedderFingerprint
 
         revision = self._snapshot.name.lower()
         pinned = len(revision) == 40 and all(c in "0123456789abcdef" for c in revision)
+        if pinned:
+            model_id = "topk-embed"
+            rev_val: str | None = revision
+        else:
+            cfg_hash = hashlib.sha256((self._snapshot / "config.json").read_bytes()).hexdigest()[
+                :16
+            ]
+            model_id = f"topk-embed:{self._snapshot.name}"
+            rev_val = cfg_hash
         return EmbedderFingerprint(
             implementation="topk-text-mean",
-            model="topk-embed" if pinned else str(self._snapshot.resolve()),
-            revision=revision if pinned else None,
+            model=model_id,
+            revision=rev_val,
             dim=self._dim,
             preprocessing=(
                 f"normalized-token-mean-v1;doc-fp16;dtype={self._dtype};"
@@ -249,11 +292,16 @@ class TopKMultiVectorEncoder:
         return mean / max(float(np.linalg.norm(mean)), 1e-12), tokens
 
     def encode_for_frame(self, text: str) -> tuple[np.ndarray, bytes | None]:
-        doc = self.encode_documents([text])[0]
-        mean = doc.mean_f16.astype(np.float32)
-        return mean / max(float(np.linalg.norm(mean)), 1e-12), (
-            doc.to_bytes() if self._index_token_vectors else None
-        )
+        return self.encode_for_frames([text])[0]
+
+    def encode_for_frames(self, texts: list[str]) -> list[tuple[np.ndarray, bytes | None]]:
+        docs = self.encode_documents(texts)
+        out: list[tuple[np.ndarray, bytes | None]] = []
+        for doc in docs:
+            mean = doc.mean_f16.astype(np.float32)
+            normed = mean / max(float(np.linalg.norm(mean)), 1e-12)
+            out.append((normed, doc.to_bytes() if self._index_token_vectors else None))
+        return out
 
     def load(self) -> None:
         with self._lock:

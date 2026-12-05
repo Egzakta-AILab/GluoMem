@@ -351,6 +351,9 @@ class _Operations:
         obs_fraction: float = 0.55,
         include_superseded: bool = False,
         source_limit: int | None = None,
+        include_candidates: bool = False,
+        exclude_event_ids: Sequence[str] | None = None,
+        only_event_ids: Sequence[str] | None = None,
         scope: Any = None,
     ) -> _Spec[TranscriptRecallResponse]:
         return self._spec(
@@ -366,6 +369,13 @@ class _Operations:
                 "obs_fraction": obs_fraction,
                 "include_superseded": include_superseded,
                 **({"source_limit": source_limit} if source_limit is not None else {}),
+                **({"include_candidates": True} if include_candidates else {}),
+                **(
+                    {"exclude_event_ids": list(exclude_event_ids)}
+                    if exclude_event_ids is not None
+                    else {}
+                ),
+                **({"only_event_ids": list(only_event_ids)} if only_event_ids is not None else {}),
             },
         )
 
@@ -1768,6 +1778,9 @@ class EmbeddedMemoryClient:
         obs_fraction: float = 0.55,
         include_superseded: bool = False,
         source_limit: int | None = None,
+        include_candidates: bool = False,
+        exclude_event_ids: Sequence[str] | None = None,
+        only_event_ids: Sequence[str] | None = None,
         scope: Any = None,
     ) -> TranscriptRecallResponse:
         from gluomem.search.transcript_store import recall_dual_loop
@@ -1787,6 +1800,9 @@ class EmbeddedMemoryClient:
                 obs_fraction=obs_fraction,
                 include_superseded=include_superseded,
                 source_limit=source_limit,
+                include_candidates=include_candidates,
+                exclude_event_ids=exclude_event_ids,
+                only_event_ids=only_event_ids,
             )
             return TranscriptRecallResponse.model_validate(
                 {**asdict(res), "latency_ms": round((time.perf_counter() - started) * 1000, 3)}
