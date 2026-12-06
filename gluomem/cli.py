@@ -538,6 +538,132 @@ def _add_hook_parser(sub: argparse._SubParsersAction) -> None:
     _add_scope_and_client_args(post_compact_p)
 
 
+def _cmd_studio(args: argparse.Namespace) -> int:
+    import tempfile
+    from pathlib import Path
+
+    from gluomem.embedding.providers import MockEmbedder, make_embedder
+    from gluomem.extras import require
+    from gluomem.frames.store import FrameStore
+    from gluomem.logging import configure_logging
+    from gluomem.storage.db import MindDB
+    from gluomem.studio.demo_seed import seed_demo_mind
+    from gluomem.studio.server import create_studio_app
+
+    require("service", "gluomem studio")
+    import uvicorn
+
+    configure_logging()
+    scope = _scope_from_cli_args(args)
+
+    if args.service_url:
+        key = (
+            Path(args.service_key_file).read_text().strip()
+            if args.service_key_file
+            else (os.environ.get("GLUOMEM_SERVICE_KEY") or "")
+        )
+        if not key:
+            print(
+                "gluomem studio: set GLUOMEM_SERVICE_KEY or pass --service-key-file for proxy mode",
+                file=sys.stderr,
+            )
+            return 1
+        app = create_studio_app(
+            service_url=args.service_url,
+            service_key=key,
+            default_scope=scope,
+            read_only=bool(args.read_only),
+        )
+        print(f"GluoMem Studio (BFF proxy -> {args.service_url}) on http://{args.host}:{args.port}")
+        uvicorn.run(app, host=args.host, port=args.port)
+        return 0
+
+    from gluomem.config.app_config import load_config
+
+    overrides = dict(args.override or [])
+    if args.demo and "dspy.model" not in overrides and not os.environ.get("GLUOMEM_DSPY__MODEL"):
+        overrides["dspy.model"] = "deepseek-flash"
+    cfg = load_config(overrides=overrides)
+    if args.demo:
+        demo_path = Path(tempfile.gettempdir()) / "gluomem-studio-demo.mind"
+        seed_demo_mind(demo_path, cfg=cfg)
+        db_path = str(demo_path)
+        embedder = MockEmbedder(dim=cfg.storage.vector_dim)
+        scope = scope if args.tenant_id else _demo_default_scope()
+        print(f"Seeded demo store at {demo_path}")
+    else:
+        db_path = args.db
+        if not db_path:
+            print(
+                "gluomem studio: pass --db <file.mind>, --demo, or --service-url",
+                file=sys.stderr,
+            )
+            return 1
+        embedder = (
+            MockEmbedder(dim=cfg.storage.vector_dim)
+            if args.mock_embedder
+            else make_embedder(cfg)
+        )
+
+    db = MindDB(db_path, dim=cfg.storage.vector_dim)
+    try:
+        store = FrameStore(
+            db, embedder=embedder, chunking=cfg.chunking, scope=scope, lifecycle=cfg.lifecycle
+        )
+        app = create_studio_app(
+            db=db,
+            store=store,
+            cfg=cfg,
+            default_scope=scope,
+            read_only=bool(args.read_only),
+        )
+        print(f"GluoMem Studio (local .mind: {db_path}) on http://{args.host}:{args.port}")
+        uvicorn.run(app, host=args.host, port=args.port)
+        return 0
+    finally:
+        db.close()
+
+
+def _demo_default_scope():  # noqa: ANN202
+    from gluomem.storage.scope import MemoryScope
+
+    return MemoryScope("egzakta", "mikhail", "personal")
+
+
+def _add_studio_parser(sub: argparse._SubParsersAction) -> None:
+    studio = sub.add_parser("studio", help="launch local GluoMem Studio visualization UI & BFF")
+    studio.add_argument("--db", default=None, help="local .mind SQLite path")
+    studio.add_argument(
+        "--demo",
+        action="store_true",
+        help="seed and open a rich realistic demo .mind database immediately",
+    )
+    studio.add_argument(
+        "--service-url",
+        default=None,
+        help="proxy to an existing GluoMem HTTP service (keeps bearer key server-side)",
+    )
+    studio.add_argument(
+        "--service-key-file",
+        default=None,
+        help="file containing bearer secret for --service-url (default: GLUOMEM_SERVICE_KEY)",
+    )
+    studio.add_argument(
+        "--host", default="127.0.0.1", help="loopback bind host (default: 127.0.0.1)"
+    )
+    studio.add_argument("--port", type=int, default=8787, help="bind port (default: 8787)")
+    studio.add_argument("--read-only", action="store_true", help="disable mutations in Studio")
+    studio.add_argument(
+        "--mock-embedder",
+        action="store_true",
+        help="use offline MockEmbedder when opening a mock-embedded .mind file",
+    )
+    studio.add_argument("--tenant-id", default=None, help="initial scope tenant_id")
+    studio.add_argument("--principal-id", default=None, help="initial scope principal_id")
+    studio.add_argument("--namespace", default=None, help="initial scope namespace")
+    _add_config_args(studio)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="gluomem",
@@ -570,6 +696,7 @@ def main(argv: list[str] | None = None) -> int:
     _add_migrate_parsers(sub)
     _add_worker_parser(sub)
     _add_serve_parser(sub)
+    _add_studio_parser(sub)
     _add_mcp_parser(sub)
     _add_hook_parser(sub)
 
@@ -604,6 +731,8 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         return _cmd_worker(args)
     if args.command == "serve":
         return _cmd_serve(args)
+    if args.command == "studio":
+        return _cmd_studio(args)
     if args.command == "mcp":
         return _cmd_mcp(args)
     if args.command == "hook":

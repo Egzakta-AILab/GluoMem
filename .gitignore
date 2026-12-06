@@ -31,9 +31,11 @@ benchmarks_data/longmemeval_s_cleaned.json
 # Binary artifacts (committed artifacts keep other extensions; *.bin ignored)
 artifacts/*.bin
 
-# Build / dist
+# Build / dist / frontend
 dist/
 build/
+node_modules/
+*.tsbuildinfo
 
 # OS noise
 .DS_Store

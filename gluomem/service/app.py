@@ -90,6 +90,7 @@ from gluomem.service.auth import (
     scope_from_headers,
     verify_bearer_header,
 )
+from gluomem.service.inspect import mount_inspect_routes
 from gluomem.service.jobs import (
     BackpressureError,
     EventConflictError,
@@ -1112,5 +1113,7 @@ def create_app(
             response.status_code = 202
             return {"status": "accepted"}
         return reply
+
+    mount_inspect_routes(app, require_scope=require_scope, runtime=runtime, cfg=cfg)
 
     return app
